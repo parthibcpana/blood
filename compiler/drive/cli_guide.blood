@@ -138,7 +138,7 @@ pub fn guide_std_text() -> str {
         "std.sys.Stdio/Env/Process (in Host) | std.os (Libc NOT in Host):",
         "  Stdio: eprintln(str) | fails { std.sys.IoError }: read_in(mut std.bytes.Bytes)->u64 (0=EOF) write_out([u8])",
         "  Env: var(str)->Option<str> arg(u64)->Option<str>",
-        "  Process: run(std.sys.command(str))->std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } | std.sys.spawn_io doesn't wait",
+        "  Process: run(std.sys.command(str))->std.sys.Output (lossy UTF-8) fails { IoError, Nonzero } | std.sys.run_bytes(cmd,lim)->BytesOutput | spawn_io",
         "  std.os: args()->Vec<str> needs { std.sys.Env } | print/eprint(str) needs { std.os.Libc } fails { std.os.Errno } | env(str)->str needs { std.sys.Env } fails { NotFound }",
         "std.json (@derive(std.Json); field @std.Json(omit_empty)): encode<T:std.Json>(T)->str decode<T:std.Json>(str)->T fails { std.json.Bad }",
         "  Cursor.new([u8])->Cursor | fails { std.json.Bad }: .field(str)->Cursor .as_u64()->u64",
