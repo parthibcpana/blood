@@ -50,6 +50,8 @@ priv const F_BLOOD_STR: u32 = 4194304
 priv const F_RUBY_DOC: u32 = 8388608
 /// Triple-quoted double strings (`"""..."""`) treat `\` literally (e.g. Kotlin raw strings).
 priv const F_TRIPLE_RAW: u32 = 16777216
+/// Backslash before newline continues `//` line comments onto the next line (C/C++/ObjC).
+priv const F_LINE_CONT: u32 = 33554432
 
 // Literal sets shared by a family: `"` and `'` strings, C `"` strings with `'c'` chars,
 // strings whose `'...'` form has no escapes (shell, SQL, YAML), and markup attributes.
@@ -78,10 +80,10 @@ pub const LANGS: [LangDef; 39] = [
     LangDef { id: LangId.Tsx, name: "TSX", exts: "tsx", alias: "", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.SlashStar, flags: QUOTES | F_BT | F_STR_NO_NL | F_SQ_NO_IDENT | F_SQ_JS_KW | F_JS_REGEX } },
     LangDef { id: LangId.JavaScript, name: "JavaScript", exts: "js,mjs,cjs", alias: "", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.SlashStar, flags: QUOTES | F_BT | F_JS_REGEX } },
     LangDef { id: LangId.Jsx, name: "JSX", exts: "jsx", alias: "", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.SlashStar, flags: QUOTES | F_BT | F_STR_NO_NL | F_SQ_NO_IDENT | F_SQ_JS_KW | F_JS_REGEX } },
-    LangDef { id: LangId.C, name: "C", exts: "c", alias: "", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.SlashStar, flags: C_LIT } },
-    LangDef { id: LangId.CHeader, name: "C Header", exts: "h", alias: "", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.SlashStar, flags: C_LIT } },
-    LangDef { id: LangId.Cpp, name: "C++", exts: "cpp,cc,cxx,hpp,hh,hxx", alias: "", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.SlashStar, flags: C_LIT | F_CPP_RAW } },
-    LangDef { id: LangId.ObjectiveC, name: "Objective-C", exts: "m,mm", alias: "objc", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.SlashStar, flags: C_LIT } },
+    LangDef { id: LangId.C, name: "C", exts: "c", alias: "", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.SlashStar, flags: C_LIT | F_LINE_CONT } },
+    LangDef { id: LangId.CHeader, name: "C Header", exts: "h", alias: "", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.SlashStar, flags: C_LIT | F_LINE_CONT } },
+    LangDef { id: LangId.Cpp, name: "C++", exts: "cpp,cc,cxx,hpp,hh,hxx", alias: "", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.SlashStar, flags: C_LIT | F_CPP_RAW | F_LINE_CONT } },
+    LangDef { id: LangId.ObjectiveC, name: "Objective-C", exts: "m,mm", alias: "objc", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.SlashStar, flags: C_LIT | F_LINE_CONT } },
     LangDef { id: LangId.Go, name: "Go", exts: "go", alias: "", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.SlashStar, flags: C_LIT | F_BT | F_BT_RAW } },
     LangDef { id: LangId.Python, name: "Python", exts: "py,pyi,pyw", alias: "", spec: LangSpec { line: LineStyle.Hash, block: BlockStyle.None, flags: QUOTES | F_TRIPLE } },
     LangDef { id: LangId.Zig, name: "Zig", exts: "zig,zon", alias: "", spec: LangSpec { line: LineStyle.Slash, block: BlockStyle.None, flags: C_LIT } },

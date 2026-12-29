@@ -2840,3 +2840,11 @@ test "kotlin raw triple-quoted string treats trailing backslash literally (#1150
     assert_split_counts(b"val s = \"\"\"X\"\"\"\n// note\n", kt, (2, 1, 1))
     assert_chunked_counts(b"val s = \"\"\"X\\\"\"\"\n// note\n", kt, (2, 1, 1))
 }
+
+test "continued C line comments stay comments across backslash-newline (#11523)" {
+    let c = spec_of("example.c")
+    assert_split_counts(b"// disabled \\\nint y;\nint x;\n", c, (3, 1, 2))
+    assert_split_counts(b"// disabled \\\nstill \\\ncomment\nint x;\n", c, (4, 1, 3))
+    assert_split_counts(b"// disabled \\\r\nint y;\r\nint x;\r\n", c, (3, 1, 2))
+    assert_chunked_counts(b"// disabled \\\nint y;\nint x;\n", c, (3, 1, 2))
+}

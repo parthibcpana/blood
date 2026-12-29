@@ -1880,6 +1880,12 @@ struct Cursor {
     Step.Go
 }
 
+/// Whether the line ending at `\n` (`nl`) is immediately preceded by `\` (allowing `\r`).
+@inline @overflow(wrap) priv fn line_ends_with_backslash(d: [u8], line_lo: u64, nl: u64) -> bool {
+    let p: u64 = if nl > line_lo && d[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+    p > line_lo && d[p - 1u64] == '\\'
+}
+
 /// Opens a line comment at `at`, where `d[at]` is the line comment's lead byte; `word_ok` says
 /// whether a shell `#` there starts a word.
 @inline @overflow(wrap) priv fn Cursor.open_line_comment(mut k: Cursor, d: [u8], lx: Lexer, at: u64, word_ok: bool) -> Step {
@@ -1888,7 +1894,14 @@ struct Cursor {
     }
     if !(word_ok && at_line(d, at, lx.end, lx.spec.line)) { return Step.Pass }
     k.line = mark_comment(k.line)
-    k.close_line(d, lx.end, find_nl_or_nul(d, at + 1u64, lx.end), Phase.LineComment)
+    let nl = find_nl_or_nul(d, at + 1u64, lx.end)
+    if has_flag(lx.spec, F_LINE_CONT) && nl < lx.end && d[nl] != 0u8 && line_ends_with_backslash(d, at + 1u64, nl) {
+        k.phase = Phase.LineComment
+        k.newline(nl)
+        k.line = LineKind.Comment
+        return Step.Go
+    }
+    k.close_line(d, lx.end, nl, Phase.LineComment)
 }
 
 /// Opens a `q`-quoted string at `hit`: the tripled form when the language has one and it is there.
@@ -3176,7 +3189,16 @@ priv fn scan_chunk(d: [u8], start: u64, end: u64, spec: LangSpec, mut st: ScanSt
             }
             Step.Go
         } else {
-            k.close_line(d, end, find_nl_or_nul(d, k.i, end), Phase.LineComment)
+            let nl = find_nl_or_nul(d, k.i, end)
+            if has_flag(lx.spec, F_LINE_CONT) && nl < end && d[nl] != 0u8 && line_ends_with_backslash(d, k.line_lo, nl) {
+                if k.line is LineKind.Start { k.line = LineKind.Comment }
+                k.phase = Phase.LineComment
+                k.newline(nl)
+                k.line = LineKind.Comment
+                Step.Go
+            } else {
+                k.close_line(d, end, nl, Phase.LineComment)
+            }
         }
         if step is Step.Binary { return Option.None }
         if step is Step.Stop { break }
