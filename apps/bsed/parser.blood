@@ -75,7 +75,9 @@ priv fn par_skip_seps(src: [u8], mut st: ParState) {
     loop {
         if st.pos >= src.len { break }
         let c: u8 = src[st.pos]
-        if c == ' ' || c == '\t' || c == '\n' || c == ';' {
+        if c == ' ' || c == '\t' || c == '\n' || c == ';'
+            || (c == '\r' && st.pos + 1 < src.len && src[st.pos + 1] == '\n')
+        {
             st.pos += 1
         } else if c == '#' {
             while st.pos < src.len && src[st.pos] != '\n' { st.pos += 1 }
@@ -95,7 +97,9 @@ priv fn par_expect_end(src: [u8], mut st: ParState) fails { SedError } {
     par_skip_blanks(src, mut st)
     if st.pos >= src.len { return }
     let c: u8 = src[st.pos]
-    if c == '\n' || c == ';' || c == '}' || c == '#' { return }
+    if c == '\n' || c == ';' || c == '}' || c == '#'
+        || (c == '\r' && st.pos + 1 < src.len && src[st.pos + 1] == '\n')
+    { return }
     fail make_error("extra characters after command")
 }
 
@@ -711,7 +715,9 @@ priv fn par_subst(src: [u8], mut st: ParState, dialect: RegexDialect) -> Op fail
                 raw: intern_filename(mut st.write_file_ids, move name),
             })
             break
-        } else if f == '\n' || f == ';' || f == '}' || f == '#' {
+        } else if f == '\n' || f == ';' || f == '}' || f == '#'
+            || (f == '\r' && st.pos + 1 < src.len && src[st.pos + 1] == '\n')
+        {
             break
         } else {
             fail make_error("unknown option to `s'")
