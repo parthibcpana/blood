@@ -84,6 +84,9 @@ test "parse_words reads --normal and the four ignore modes, alone and in one clu
     assert c.comparison.ignore_case && c.comparison.space == .All && c.comparison.ignore_blank
     assert c.style == .Normal
     assert parse_words(["-U0", "-u"])?.context == 3
+    assert parse_words(["--unified", "-0"])?.context == 3
+    assert parse_words(["--unified", "-5"])?.context == 5
+    assert parse_words(["--context", "-0"])?.context == 3
     assert parse_words(["-C2"])?.style == .Context
     assert parse_words(["-rN"])?.new_file
 }

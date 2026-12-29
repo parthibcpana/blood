@@ -158,7 +158,7 @@ priv fn style(c: Cli, mut o: Options, old_context: Option<u64>) fails { Fault } 
     for s in c.context { n = std.num.max(n, number(s, "context length")?) }
     if o.style is .Unified | .Context { o.context = n }
     if old_context is .Some(value) {
-        o.context = if c.unified.len() + c.context.len() > 0 { std.num.max(n, value) } else { value }
+        o.context = if c.unified_flag || c.context_flag || c.unified.len() + c.context.len() > 0 { std.num.max(n, value) } else { value }
     }
     for s in c.width {
         o.width = number(s, "width")?
