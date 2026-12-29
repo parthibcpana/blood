@@ -1,0 +1,188 @@
+/// Optimizers (`SGD`, `Adam`, `AdamW`, `RMSprop`), gradient norm clipping, and LR schedulers.
+namespace ml
+
+/// Stochastic gradient descent with optional momentum and L2 weight decay.
+pub struct Sgd {
+    pub lr: f64,
+    pub momentum: f64,
+    pub weight_decay: f64,
+    priv velocity: Vec<Tensor>,
+}
+
+/// Creates an `Sgd` optimizer.
+pub fn Sgd.new(lr: f64, momentum: f64, weight_decay: f64) -> Sgd fails { Error } {
+    if lr <= 0.0 || !lr.is_finite() { fail Error.InvalidParam { code: 20u64 } }
+    if momentum < 0.0 || momentum >= 1.0 { fail Error.InvalidParam { code: 21u64 } }
+    if weight_decay < 0.0 { fail Error.InvalidParam { code: 22u64 } }
+    Sgd { lr, momentum, weight_decay, velocity: [] }
+}
+
+/// Applies one in-place SGD update step to `param` at slot `slot_idx`.
+pub fn Sgd.step_param(mut opt: Sgd, slot_idx: u64, mut param: Tensor, grad: Tensor) fails { Error } {
+    require_same_shape(param, grad)?
+    while opt.velocity.len() <= slot_idx {
+        opt.velocity.push(Tensor.zeros_like(param))
+    }
+    let lr = opt.lr
+    let mom = opt.momentum
+    let wd = opt.weight_decay
+    for i in 0..param.data.len() {
+        let g = grad.data[i]
+        if wd > 0.0 { g += wd * param.data[i] }
+        if mom > 0.0 {
+            let v = mom * opt.velocity[slot_idx].data[i] + g
+            opt.velocity[slot_idx].data[i] = v
+            param.data[i] -= lr * v
+        } else {
+            param.data[i] -= lr * g
+        }
+    }
+}
+
+/// Adam / AdamW adaptive moment optimizer.
+pub struct Adam {
+    pub lr: f64,
+    pub beta1: f64,
+    pub beta2: f64,
+    pub eps: f64,
+    pub weight_decay: f64,
+    pub decoupled: bool,
+    priv t: u64,
+    priv m: Vec<Tensor>,
+    priv v: Vec<Tensor>,
+}
+
+/// Creates a standard Adam optimizer (`beta1 = 0.9, beta2 = 0.999, eps = 1e-8`).
+pub fn Adam.new(lr: f64) -> Adam fails { Error } {
+    Adam.with_config(lr, 0.9, 0.999, 1e-8, 0.0, false)?
+}
+
+/// Creates an AdamW optimizer with decoupled weight decay.
+pub fn Adam.adamw(lr: f64, weight_decay: f64) -> Adam fails { Error } {
+    Adam.with_config(lr, 0.9, 0.999, 1e-8, weight_decay, true)?
+}
+
+/// Creates an Adam/AdamW optimizer with explicit hyperparameters.
+pub fn Adam.with_config(
+    lr: f64, beta1: f64, beta2: f64, eps: f64, weight_decay: f64, decoupled: bool,
+) -> Adam fails { Error } {
+    if lr <= 0.0 || !lr.is_finite() { fail Error.InvalidParam { code: 23u64 } }
+    if beta1 <= 0.0 || beta1 >= 1.0 || beta2 <= 0.0 || beta2 >= 1.0 {
+        fail Error.InvalidParam { code: 24u64 }
+    }
+    if eps <= 0.0 || !eps.is_finite() || weight_decay < 0.0 {
+        fail Error.InvalidParam { code: 25u64 }
+    }
+    Adam { lr, beta1, beta2, eps, weight_decay, decoupled, t: 0u64, m: [], v: [] }
+}
+
+/// Advances the Adam step counter once per optimization step (before updating parameters).
+pub fn Adam.next_step(mut opt: Adam) {
+    opt.t += 1u64
+}
+
+/// Applies the Adam/AdamW update to `param` at slot `slot_idx` using the current step counter.
+pub fn Adam.step_param(mut opt: Adam, slot_idx: u64, mut param: Tensor, grad: Tensor) fails { Error } {
+    require_same_shape(param, grad)?
+    if opt.t == 0u64 { opt.t = 1u64 }
+    while opt.m.len() <= slot_idx {
+        opt.m.push(Tensor.zeros_like(param))
+        opt.v.push(Tensor.zeros_like(param))
+    }
+    let step_f = opt.t.to_f64()
+    let b1 = opt.beta1
+    let b2 = opt.beta2
+    let bc1 = 1.0 - std.f64.pow(b1, step_f)
+    let bc2 = 1.0 - std.f64.pow(b2, step_f)
+    let lr = opt.lr
+    let eps = opt.eps
+    let wd = opt.weight_decay
+    for i in 0..param.data.len() {
+        let p = param.data[i]
+        let g = grad.data[i]
+        if wd > 0.0 {
+            if opt.decoupled {
+                p = p * (1.0 - lr * wd)
+            } else {
+                g += wd * p
+            }
+        }
+        let m_i = b1 * opt.m[slot_idx].data[i] + (1.0 - b1) * g
+        let v_i = b2 * opt.v[slot_idx].data[i] + (1.0 - b2) * g * g
+        opt.m[slot_idx].data[i] = m_i
+        opt.v[slot_idx].data[i] = v_i
+        let m_hat = m_i / bc1
+        let v_hat = v_i / bc2
+        param.data[i] = p - lr * m_hat / (v_hat.sqrt() + eps)
+    }
+}
+
+/// RMSprop optimizer.
+pub struct RmsProp {
+    pub lr: f64,
+    pub alpha: f64,
+    pub eps: f64,
+    priv sq_avg: Vec<Tensor>,
+}
+
+/// Creates an `RmsProp` optimizer (`alpha = 0.99, eps = 1e-8`).
+pub fn RmsProp.new(lr: f64, alpha: f64, eps: f64) -> RmsProp fails { Error } {
+    if lr <= 0.0 || !lr.is_finite() || alpha <= 0.0 || alpha >= 1.0 || eps <= 0.0 {
+        fail Error.InvalidParam { code: 26u64 }
+    }
+    RmsProp { lr, alpha, eps, sq_avg: [] }
+}
+
+/// Applies one RMSprop update step to `param` at slot `slot_idx`.
+pub fn RmsProp.step_param(mut opt: RmsProp, slot_idx: u64, mut param: Tensor, grad: Tensor) fails { Error } {
+    require_same_shape(param, grad)?
+    while opt.sq_avg.len() <= slot_idx {
+        opt.sq_avg.push(Tensor.zeros_like(param))
+    }
+    let a = opt.alpha
+    for i in 0..param.data.len() {
+        let g = grad.data[i]
+        let s = a * opt.sq_avg[slot_idx].data[i] + (1.0 - a) * g * g
+        opt.sq_avg[slot_idx].data[i] = s
+        param.data[i] -= opt.lr * g / (s.sqrt() + opt.eps)
+    }
+}
+
+/// Clips gradients in place so their combined global L2 norm does not exceed `max_norm`.
+/// Returns the unclipped global L2 norm.
+pub fn clip_grad_norm(mut grads: Vec<Tensor>, max_norm: f64) -> f64 fails { Error } {
+    if max_norm <= 0.0 || !max_norm.is_finite() { fail Error.InvalidParam { code: 27u64 } }
+    let sum_sq = 0.0
+    for g in grads {
+        for v in g.data { sum_sq += v * v }
+    }
+    let total_norm = sum_sq.sqrt()
+    if total_norm > max_norm {
+        let coef = max_norm / (total_norm + 1e-12)
+        for i in 0..grads.len() {
+            for j in 0..grads[i].data.len() {
+                grads[i].data[j] = grads[i].data[j] * coef
+            }
+        }
+    }
+    total_norm
+}
+
+// --- Learning-rate schedulers ---
+
+/// Step decay learning-rate schedule: `base_lr * gamma^(epoch / step_size)`.
+pub fn step_lr(base_lr: f64, epoch: u64, step_size: u64, gamma: f64) -> f64 fails { Error } {
+    if step_size == 0u64 || base_lr <= 0.0 || gamma <= 0.0 {
+        fail Error.InvalidParam { code: 28u64 }
+    }
+    let k = (epoch / step_size).to_f64()
+    base_lr * std.f64.pow(gamma, k)
+}
+
+/// Cosine annealing learning-rate schedule from `max_lr` down to `min_lr` over `total_steps`.
+pub fn cosine_annealing_lr(max_lr: f64, min_lr: f64, step: u64, total_steps: u64) -> f64 fails { Error } {
+    if total_steps == 0u64 || max_lr < min_lr { fail Error.InvalidParam { code: 29u64 } }
+    let clamped = if step > total_steps { total_steps } else { step }
+    let progress = clamped.to_f64() / total_steps.to_f64()
+    min_lr + 0.5 * (max_lr - min_lr) * (1.0 + (PI * progress).cos())
+}

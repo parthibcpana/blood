@@ -1,0 +1,418 @@
+/// Elementwise arithmetic, activations, reductions, axis reductions, and row broadcasting.
+namespace ml
+
+/// Applies `a[i] + b[i]` elementwise for equal-shaped tensors.
+pub fn add(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    require_same_shape(a, b)?
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(a.data[i] + b.data[i]) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Applies `a[i] - b[i]` elementwise for equal-shaped tensors.
+pub fn sub(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    require_same_shape(a, b)?
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(a.data[i] - b.data[i]) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Applies Hadamard product `a[i] * b[i]` elementwise for equal-shaped tensors.
+pub fn mul(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    require_same_shape(a, b)?
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(a.data[i] * b.data[i]) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Applies `a[i] / b[i]` elementwise for equal-shaped tensors.
+pub fn div(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    require_same_shape(a, b)?
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(a.data[i] / b.data[i]) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Multiplies every element by scalar `s`.
+pub fn scale(a: Tensor, s: f64) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(a.data[i] * s) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Adds scalar `s` to every element.
+pub fn add_scalar(a: Tensor, s: f64) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(a.data[i] + s) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Negates every element.
+pub fn neg(a: Tensor) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(-a.data[i]) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Elementwise absolute value.
+pub fn abs_t(a: Tensor) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(a.data[i].abs()) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Elementwise square `x * x`.
+pub fn sq(a: Tensor) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { let v = a.data[i]; data.push(v * v) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Elementwise square root.
+pub fn sqrt_t(a: Tensor) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(a.data[i].sqrt()) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Elementwise exponential `e^x`.
+pub fn exp_t(a: Tensor) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(a.data[i].exp()) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Elementwise natural logarithm `ln(x)`.
+pub fn log_t(a: Tensor) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(a.data[i].ln()) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Elementwise power `x^p`.
+pub fn pow_scalar(a: Tensor, p: f64) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(std.f64.pow(a.data[i], p)) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Elementwise clamp into `[lo, hi]`.
+pub fn clamp_t(a: Tensor, lo: f64, hi: f64) -> Tensor fails { Error } {
+    if lo > hi { fail Error.InvalidParam { code: 2u64 } }
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = a.data[i]
+        data.push(if v < lo { lo } else if v > hi { hi } else { v })
+    }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Adds a 1-D bias vector `[cols]` to every row of a 2-D matrix `[rows, cols]`.
+pub fn add_bias_rows(mat: Tensor, bias: Tensor) -> Tensor fails { Error } {
+    let (rows, cols) = require_2d(mat)?
+    let b_len = require_1d(bias)?
+    if b_len != cols { fail Error.ShapeMismatch { expected: cols, actual: b_len } }
+    let data: Vec<f64> = Vec.with_capacity(mat.data.len())
+    for i in 0..rows {
+        let off = i * cols
+        for j in 0..cols {
+            data.push(mat.data[off + j] + bias.data[j])
+        }
+    }
+    Tensor { dims: [rows, cols], data }
+}
+
+// --- Activations ---
+
+/// Numerically stable scalar logistic sigmoid `1 / (1 + e^-x)`.
+pub fn sigmoid_scalar(x: f64) -> f64 {
+    if x >= 0.0 {
+        let z = (-x).exp()
+        1.0 / (1.0 + z)
+    } else {
+        let z = x.exp()
+        z / (1.0 + z)
+    }
+}
+
+/// Scalar SiLU / Swish activation `x * sigmoid(x)`.
+pub fn silu_scalar(x: f64) -> f64 {
+    x * sigmoid_scalar(x)
+}
+
+/// Scalar tanh-approximation GELU activation.
+pub fn gelu_scalar(x: f64) -> f64 {
+    let c = 0.7978845608028654 // sqrt(2 / pi)
+    let inner = c * (x + 0.044715 * x * x * x)
+    0.5 * x * (1.0 + inner.tanh())
+}
+
+/// Elementwise ReLU `max(0, x)`.
+pub fn relu(a: Tensor) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = a.data[i]
+        data.push(if v > 0.0 { v } else { 0.0 })
+    }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Elementwise Leaky ReLU (`x` if `x > 0`, else `alpha * x`).
+pub fn leaky_relu(a: Tensor, alpha: f64) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = a.data[i]
+        data.push(if v > 0.0 { v } else { alpha * v })
+    }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Elementwise sigmoid.
+pub fn sigmoid(a: Tensor) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(sigmoid_scalar(a.data[i])) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Elementwise hyperbolic tangent.
+pub fn tanh_t(a: Tensor) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(a.data[i].tanh()) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Elementwise SiLU (Swish).
+pub fn silu(a: Tensor) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(silu_scalar(a.data[i])) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Elementwise GELU (tanh approximation).
+pub fn gelu(a: Tensor) -> Tensor {
+    let n = a.data.len()
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { data.push(gelu_scalar(a.data[i])) }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Numerically stable softmax along the last axis of a 1-D or 2-D tensor.
+pub fn softmax(a: Tensor) -> Tensor fails { Error } {
+    if a.is_empty() { fail Error.EmptyTensor }
+    let r = a.dims.len()
+    if r != 1u64 && r != 2u64 {
+        fail Error.RankMismatch { expected: 2u64, actual: r }
+    }
+    let rows = if r == 1u64 { 1u64 } else { a.dims[0] }
+    let cols = if r == 1u64 { a.dims[0] } else { a.dims[1] }
+    if cols == 0u64 { fail Error.EmptyTensor }
+    let data: Vec<f64> = Vec.filled(a.data.len(), 0.0)
+    for i in 0..rows {
+        let off = i * cols
+        let mx = a.data[off]
+        for j in 1..cols {
+            let v = a.data[off + j]
+            if v > mx { mx = v }
+        }
+        let s = 0.0
+        for j in 0..cols {
+            let e = (a.data[off + j] - mx).exp()
+            data[off + j] = e
+            s += e
+        }
+        let inv = 1.0 / s
+        for j in 0..cols {
+            data[off + j] = data[off + j] * inv
+        }
+    }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+/// Numerically stable log-softmax along the last axis of a 1-D or 2-D tensor.
+pub fn log_softmax(a: Tensor) -> Tensor fails { Error } {
+    if a.is_empty() { fail Error.EmptyTensor }
+    let r = a.dims.len()
+    if r != 1u64 && r != 2u64 {
+        fail Error.RankMismatch { expected: 2u64, actual: r }
+    }
+    let rows = if r == 1u64 { 1u64 } else { a.dims[0] }
+    let cols = if r == 1u64 { a.dims[0] } else { a.dims[1] }
+    if cols == 0u64 { fail Error.EmptyTensor }
+    let data: Vec<f64> = Vec.filled(a.data.len(), 0.0)
+    for i in 0..rows {
+        let off = i * cols
+        let mx = a.data[off]
+        for j in 1..cols {
+            let v = a.data[off + j]
+            if v > mx { mx = v }
+        }
+        let s = 0.0
+        for j in 0..cols {
+            s += (a.data[off + j] - mx).exp()
+        }
+        let lse = mx + s.ln()
+        for j in 0..cols {
+            data[off + j] = a.data[off + j] - lse
+        }
+    }
+    Tensor { dims: a.dims.clone(), data }
+}
+
+// --- Global & axis reductions ---
+
+/// Sum of all elements (`0.0` for empty tensors).
+pub fn sum_all(a: Tensor) -> f64 {
+    let s = 0.0
+    for v in a.data { s += v }
+    s
+}
+
+/// Arithmetic mean of all elements.
+pub fn mean_all(a: Tensor) -> f64 fails { Error } {
+    if a.is_empty() { fail Error.EmptyTensor }
+    sum_all(a) / a.data.len().to_f64()
+}
+
+/// Maximum element value.
+pub fn max_all(a: Tensor) -> f64 fails { Error } {
+    if a.is_empty() { fail Error.EmptyTensor }
+    let mx = a.data[0]
+    for i in 1..a.data.len() {
+        if a.data[i] > mx { mx = a.data[i] }
+    }
+    mx
+}
+
+/// Minimum element value.
+pub fn min_all(a: Tensor) -> f64 fails { Error } {
+    if a.is_empty() { fail Error.EmptyTensor }
+    let mn = a.data[0]
+    for i in 1..a.data.len() {
+        if a.data[i] < mn { mn = a.data[i] }
+    }
+    mn
+}
+
+/// Index of the maximum element (first occurrence on ties).
+pub fn argmax(a: Tensor) -> u64 fails { Error } {
+    if a.is_empty() { fail Error.EmptyTensor }
+    let best_i: u64 = 0u64
+    let best_v = a.data[0]
+    for i in 1..a.data.len() {
+        if a.data[i] > best_v {
+            best_v = a.data[i]
+            best_i = i
+        }
+    }
+    best_i
+}
+
+/// Index of the minimum element (first occurrence on ties).
+pub fn argmin(a: Tensor) -> u64 fails { Error } {
+    if a.is_empty() { fail Error.EmptyTensor }
+    let best_i: u64 = 0u64
+    let best_v = a.data[0]
+    for i in 1..a.data.len() {
+        if a.data[i] < best_v {
+            best_v = a.data[i]
+            best_i = i
+        }
+    }
+    best_i
+}
+
+/// Euclidean / Frobenius L2 norm.
+pub fn norm2(a: Tensor) -> f64 {
+    let s = 0.0
+    for v in a.data { s += v * v }
+    s.sqrt()
+}
+
+/// Population variance of all elements.
+pub fn var_all(a: Tensor) -> f64 fails { Error } {
+    let m = mean_all(a)?
+    let s = 0.0
+    for v in a.data {
+        let d = v - m
+        s += d * d
+    }
+    s / a.data.len().to_f64()
+}
+
+/// Population standard deviation of all elements.
+pub fn std_all(a: Tensor) -> f64 fails { Error } {
+    var_all(a)?.sqrt()
+}
+
+/// Sums a 2-D matrix along `axis` (`0` = collapse rows -> `[cols]`, `1` = collapse cols -> `[rows]`).
+pub fn sum_axis(a: Tensor, axis: u64) -> Tensor fails { Error } {
+    let (rows, cols) = require_2d(a)?
+    if axis == 0u64 {
+        let out: Vec<f64> = Vec.filled(cols, 0.0)
+        for i in 0..rows {
+            let off = i * cols
+            for j in 0..cols { out[j] += a.data[off + j] }
+        }
+        Tensor { dims: [cols], data: out }
+    } else if axis == 1u64 {
+        let out: Vec<f64> = Vec.filled(rows, 0.0)
+        for i in 0..rows {
+            let off = i * cols
+            let s = 0.0
+            for j in 0..cols { s += a.data[off + j] }
+            out[i] = s
+        }
+        Tensor { dims: [rows], data: out }
+    } else {
+        fail Error.InvalidAxis { axis, rank: 2u64 }
+    }
+}
+
+/// Means of a 2-D matrix along `axis` (`0` = per column, `1` = per row).
+pub fn mean_axis(a: Tensor, axis: u64) -> Tensor fails { Error } {
+    let (rows, cols) = require_2d(a)?
+    let s = sum_axis(a, axis)?
+    let denom = if axis == 0u64 { rows.to_f64() } else { cols.to_f64() }
+    if denom == 0.0 { fail Error.EmptyTensor }
+    scale(s, 1.0 / denom)
+}
+
+/// Row-wise argmax of a 2-D matrix `[rows, cols]`, returning `Vec<u64>` of length `rows`.
+pub fn argmax_rows(a: Tensor) -> Vec<u64> fails { Error } {
+    let (rows, cols) = require_2d(a)?
+    if cols == 0u64 { fail Error.EmptyTensor }
+    let out: Vec<u64> = Vec.with_capacity(rows)
+    for i in 0..rows {
+        let off = i * cols
+        let best_j: u64 = 0u64
+        let best_v = a.data[off]
+        for j in 1..cols {
+            let v = a.data[off + j]
+            if v > best_v {
+                best_v = v
+                best_j = j
+            }
+        }
+        out.push(best_j)
+    }
+    out
+}

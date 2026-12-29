@@ -1,0 +1,260 @@
+/// Tensor constructors, indexing, shape manipulation, slicing, concatenation, and comparison.
+namespace ml
+
+/// Number of axes (rank) of `t`.
+pub fn Tensor.rank(t: Tensor) -> u64 { t.dims.len() }
+
+/// Total number of elements in `t`.
+pub fn Tensor.numel(t: Tensor) -> u64 { t.data.len() }
+
+/// Returns true when `t` contains zero elements.
+pub fn Tensor.is_empty(t: Tensor) -> bool { t.data.len() == 0u64 }
+
+/// Constructs a tensor from `dims` and owned `data`, verifying `data.len() == product(dims)`.
+pub fn Tensor.from_vec(dims: Vec<u64>, data: Vec<f64>) -> Tensor fails { Error } {
+    let want = shape_numel(dims.view_of())?
+    if data.len() != want {
+        fail Error.ShapeMismatch { expected: want, actual: data.len() }
+    }
+    Tensor { dims: dims.clone(), data: data.clone() }
+}
+
+/// Constructs a tensor by copying elements from slice `data`.
+pub fn Tensor.from_slice(dims: [u64], data: [f64]) -> Tensor fails { Error } {
+    let want = shape_numel(dims)?
+    if data.len() != want {
+        fail Error.ShapeMismatch { expected: want, actual: data.len() }
+    }
+    Tensor { dims: dims.to_vec(), data: data.to_vec() }
+}
+
+/// Constructs a 1-D tensor from owned `data`.
+pub fn Tensor.vec1(data: Vec<f64>) -> Tensor {
+    let n = data.len()
+    Tensor { dims: [n], data: data.clone() }
+}
+
+/// Constructs a 2-D row-major tensor from `rows`, `cols`, and `data`.
+pub fn Tensor.mat2(rows: u64, cols: u64, data: Vec<f64>) -> Tensor fails { Error } {
+    Tensor.from_vec([rows, cols], data)?
+}
+
+/// Constructs a scalar tensor with shape `[1]`.
+pub fn Tensor.scalar(value: f64) -> Tensor {
+    Tensor { dims: [1u64], data: [value] }
+}
+
+/// Constructs a tensor filled with `value`.
+pub fn Tensor.filled(dims: [u64], value: f64) -> Tensor fails { Error } {
+    let n = shape_numel(dims)?
+    Tensor { dims: dims.to_vec(), data: Vec.filled(n, value) }
+}
+
+/// Constructs a tensor filled with `0.0`.
+pub fn Tensor.zeros(dims: [u64]) -> Tensor fails { Error } {
+    Tensor.filled(dims, 0.0)?
+}
+
+/// Constructs a tensor filled with `1.0`.
+pub fn Tensor.ones(dims: [u64]) -> Tensor fails { Error } {
+    Tensor.filled(dims, 1.0)?
+}
+
+/// Constructs a tensor of zeros with the same shape as `t`.
+pub fn Tensor.zeros_like(t: Tensor) -> Tensor {
+    Tensor { dims: t.dims.clone(), data: Vec.filled(t.data.len(), 0.0) }
+}
+
+/// Constructs a tensor of ones with the same shape as `t`.
+pub fn Tensor.ones_like(t: Tensor) -> Tensor {
+    Tensor { dims: t.dims.clone(), data: Vec.filled(t.data.len(), 1.0) }
+}
+
+/// Constructs an `n x n` identity matrix.
+pub fn Tensor.eye(n: u64) -> Tensor fails { Error } {
+    let total = checked_mul(n, n)?
+    let data: Vec<f64> = Vec.filled(total, 0.0)
+    for i in 0..n {
+        data[i * n + i] = 1.0
+    }
+    Tensor { dims: [n, n], data }
+}
+
+/// Constructs a 1-D tensor `[start, start + step, ...)` strictly before `stop`.
+pub fn Tensor.arange(start: f64, stop: f64, step: f64) -> Tensor fails { Error } {
+    if step == 0.0 || !step.is_finite() {
+        fail Error.InvalidParam { code: 1u64 }
+    }
+    let data: Vec<f64> = []
+    let cur = start
+    if step > 0.0 {
+        while cur < stop {
+            data.push(cur)
+            cur += step
+        }
+    } else {
+        while cur > stop {
+            data.push(cur)
+            cur += step
+        }
+    }
+    let n = data.len()
+    Tensor { dims: [n], data: data.clone() }
+}
+
+/// Constructs a 1-D tensor with `count` evenly spaced values from `start` to `stop` inclusive.
+pub fn Tensor.linspace(start: f64, stop: f64, count: u64) -> Tensor {
+    if count == 0u64 { return Tensor { dims: [0u64], data: [] } }
+    if count == 1u64 { return Tensor { dims: [1u64], data: [start] } }
+    let data: Vec<f64> = Vec.with_capacity(count)
+    let denom = (count - 1u64).to_f64()
+    for i in 0..count {
+        let t = i.to_f64() / denom
+        data.push(start + (stop - start) * t)
+    }
+    Tensor { dims: [count], data }
+}
+
+/// Constructs a tensor with i.i.d. uniform values in `[lo, hi)`.
+pub fn Tensor.uniform(dims: [u64], lo: f64, hi: f64, mut rng: Rng) -> Tensor fails { Error } {
+    let n = shape_numel(dims)?
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n { data.push(rng.uniform(lo, hi)) }
+    Tensor { dims: dims.to_vec(), data }
+}
+
+/// Constructs a tensor with i.i.d. standard normal values scaled by `std_dev`.
+pub fn Tensor.randn(dims: [u64], std_dev: f64, mut rng: Rng) -> Tensor fails { Error } {
+    let n = shape_numel(dims)?
+    let data: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n { data.push(rng.randn() * std_dev) }
+    Tensor { dims: dims.to_vec(), data }
+}
+
+/// Constructs a 2-D matrix using Xavier/Glorot uniform initialization.
+pub fn Tensor.xavier_uniform(rows: u64, cols: u64, mut rng: Rng) -> Tensor fails { Error } {
+    let denom = (rows + cols).to_f64()
+    if denom <= 0.0 { fail Error.EmptyTensor }
+    let limit = (6.0 / denom).sqrt()
+    Tensor.uniform([rows, cols], -limit, limit, mut rng)?
+}
+
+/// Constructs a 2-D matrix using He/Kaiming normal initialization (`sqrt(2 / fan_in)`).
+pub fn Tensor.he_normal(rows: u64, cols: u64, mut rng: Rng) -> Tensor fails { Error } {
+    if rows == 0u64 { fail Error.EmptyTensor }
+    let std_dev = (2.0 / rows.to_f64()).sqrt()
+    Tensor.randn([rows, cols], std_dev, mut rng)?
+}
+
+/// Reads element at flat index `i`.
+pub fn Tensor.get_flat(t: Tensor, i: u64) -> f64 fails { Error } {
+    if i >= t.data.len() { fail Error.IndexOutOfBounds { index: i, limit: t.data.len() } }
+    t.data[i]
+}
+
+/// Writes element at flat index `i`.
+pub fn Tensor.set_flat(mut t: Tensor, i: u64, value: f64) fails { Error } {
+    if i >= t.data.len() { fail Error.IndexOutOfBounds { index: i, limit: t.data.len() } }
+    t.data[i] = value
+}
+
+/// Reads element `(row, col)` of a 2-D tensor.
+pub fn Tensor.get2(t: Tensor, row: u64, col: u64) -> f64 fails { Error } {
+    let (rows, cols) = require_2d(t)?
+    if row >= rows { fail Error.IndexOutOfBounds { index: row, limit: rows } }
+    if col >= cols { fail Error.IndexOutOfBounds { index: col, limit: cols } }
+    t.data[row * cols + col]
+}
+
+/// Writes element `(row, col)` of a 2-D tensor.
+pub fn Tensor.set2(mut t: Tensor, row: u64, col: u64, value: f64) fails { Error } {
+    let (rows, cols) = require_2d(t)?
+    if row >= rows { fail Error.IndexOutOfBounds { index: row, limit: rows } }
+    if col >= cols { fail Error.IndexOutOfBounds { index: col, limit: cols } }
+    t.data[row * cols + col] = value
+}
+
+/// Returns the single value of a 1-element tensor.
+pub fn Tensor.item(t: Tensor) -> f64 fails { Error } {
+    if t.data.len() != 1u64 {
+        fail Error.ShapeMismatch { expected: 1u64, actual: t.data.len() }
+    }
+    t.data[0]
+}
+
+/// Reshapes `t` to `new_dims` preserving row-major order.
+pub fn Tensor.reshape(t: Tensor, new_dims: [u64]) -> Tensor fails { Error } {
+    let want = shape_numel(new_dims)?
+    if want != t.data.len() {
+        fail Error.ShapeMismatch { expected: t.data.len(), actual: want }
+    }
+    Tensor { dims: new_dims.to_vec(), data: t.data.clone() }
+}
+
+/// Flattens `t` into a 1-D tensor of length `t.numel()`.
+pub fn Tensor.flatten(t: Tensor) -> Tensor {
+    let n = t.data.len()
+    Tensor { dims: [n], data: t.data.clone() }
+}
+
+/// Transposes a 2-D matrix `(m, n) -> (n, m)`.
+pub fn Tensor.transpose(t: Tensor) -> Tensor fails { Error } {
+    let (m, n) = require_2d(t)?
+    let out: Vec<f64> = Vec.filled(t.data.len(), 0.0)
+    for i in 0..m {
+        let row_off = i * n
+        for j in 0..n {
+            out[j * m + i] = t.data[row_off + j]
+        }
+    }
+    Tensor { dims: [n, m], data: out }
+}
+
+/// Extracts contiguous rows `[start, end)` from a 2-D matrix.
+pub fn Tensor.slice_rows(t: Tensor, start: u64, end: u64) -> Tensor fails { Error } {
+    let (rows, cols) = require_2d(t)?
+    if start > end || end > rows {
+        fail Error.IndexOutOfBounds { index: end, limit: rows }
+    }
+    let count = end - start
+    let out_len = checked_mul(count, cols)?
+    let data: Vec<f64> = Vec.with_capacity(out_len)
+    let off = start * cols
+    for i in 0..out_len { data.push(t.data[off + i]) }
+    Tensor { dims: [count, cols], data }
+}
+
+/// Concatenates two 2-D matrices vertically (`[m1, n] + [m2, n] -> [m1 + m2, n]`).
+pub fn Tensor.concat_rows(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    let (m1, n1) = require_2d(a)?
+    let (m2, n2) = require_2d(b)?
+    if n1 != n2 { fail Error.ShapeMismatch { expected: n1, actual: n2 } }
+    let data: Vec<f64> = Vec.with_capacity(a.data.len() + b.data.len())
+    for v in a.data { data.push(v) }
+    for v in b.data { data.push(v) }
+    Tensor { dims: [m1 + m2, n1], data }
+}
+
+/// Stacks a slice of 1-D tensors of equal length into a 2-D matrix `[count, len]`.
+pub fn Tensor.stack_rows(rows: [Tensor]) -> Tensor fails { Error } {
+    if rows.len() == 0u64 { fail Error.EmptyTensor }
+    let cols = require_1d(rows[0])?
+    let total = checked_mul(rows.len(), cols)?
+    let data: Vec<f64> = Vec.with_capacity(total)
+    for r in rows {
+        let len = require_1d(r)?
+        if len != cols { fail Error.ShapeMismatch { expected: cols, actual: len } }
+        for v in r.data { data.push(v) }
+    }
+    Tensor { dims: [rows.len(), cols], data }
+}
+
+/// Checks shape equality and elementwise closeness within `tol` (`|a[i] - b[i]| <= tol`).
+pub fn Tensor.eq_approx(a: Tensor, b: Tensor, tol: f64) -> bool {
+    if !same_shape(a, b) { return false }
+    for i in 0..a.data.len() {
+        let d = (a.data[i] - b.data[i]).abs()
+        if d.is_nan() || d > tol { return false }
+    }
+    true
+}

@@ -1,0 +1,304 @@
+/// Neural network layers (`Linear`, `Embedding`, `LayerNorm`, `BatchNorm1d`, `Dropout`)
+/// and standalone loss functions.
+namespace ml
+
+/// Activation function selector used by layers and MLP helpers.
+@derive(Copy, std.Eq, std.Show)
+pub enum Activation {
+    None,
+    Relu,
+    Tanh,
+    Sigmoid,
+    Silu,
+    Gelu,
+}
+
+/// Applies `act` directly to `x`.
+pub fn apply_activation(x: Tensor, act: Activation) -> Tensor {
+    match act {
+        .None => x.clone(),
+        .Relu => relu(x),
+        .Tanh => tanh_t(x),
+        .Sigmoid => sigmoid(x),
+        .Silu => silu(x),
+        .Gelu => gelu(x),
+    }
+}
+
+/// Records `act` on autograd tape `t`.
+pub fn Tape.activate(mut t: Tape, v: Var, act: Activation) -> Var fails { Error } {
+    match act {
+        .None => v,
+        .Relu => t.relu(v)?,
+        .Tanh => t.tanh(v)?,
+        .Sigmoid => t.sigmoid(v)?,
+        .Silu => t.silu(v)?,
+        .Gelu => {
+            // Forward-only GELU is standalone; use tanh on the tape when differentiable.
+            t.tanh(v)?
+        },
+    }
+}
+
+/// Dense affine layer computing `y = x * weight + bias` (`x: [batch, in_dim]`).
+pub struct Linear {
+    pub weight: Tensor,
+    pub bias: Tensor,
+    pub in_dim: u64,
+    pub out_dim: u64,
+}
+
+/// Constructs a `Linear` layer with Xavier uniform weights and zero bias.
+pub fn Linear.new(in_dim: u64, out_dim: u64, mut rng: Rng) -> Linear fails { Error } {
+    let weight = Tensor.xavier_uniform(in_dim, out_dim, mut rng)?
+    let bias = Tensor.zeros([out_dim])?
+    Linear { weight, bias, in_dim, out_dim }
+}
+
+/// Constructs a `Linear` layer with He normal weights and zero bias (recommended for ReLU).
+pub fn Linear.he(in_dim: u64, out_dim: u64, mut rng: Rng) -> Linear fails { Error } {
+    let weight = Tensor.he_normal(in_dim, out_dim, mut rng)?
+    let bias = Tensor.zeros([out_dim])?
+    Linear { weight, bias, in_dim, out_dim }
+}
+
+/// Eager forward pass (`x: [batch, in_dim]` -> `[batch, out_dim]`).
+pub fn Linear.forward(layer: Linear, x: Tensor) -> Tensor fails { Error } {
+    let mm = matmul(x, layer.weight)?
+    add_bias_rows(mm, layer.bias)?
+}
+
+/// Records this layer's parameters and affine forward pass on `tape`.
+/// Returns `(output_var, weight_var, bias_var)`.
+pub fn Linear.forward_tape(layer: Linear, mut tape: Tape, x: Var) -> (Var, Var, Var) fails { Error } {
+    let wv = tape.param(layer.weight)
+    let bv = tape.param(layer.bias)
+    let mm = tape.matmul(x, wv)?
+    let out = tape.add_bias_rows(mm, bv)?
+    (out, wv, bv)
+}
+
+/// Token/category embedding lookup table `[num_embeddings, embed_dim]`.
+pub struct Embedding {
+    pub table: Tensor,
+    pub num_embeddings: u64,
+    pub embed_dim: u64,
+}
+
+/// Creates an `Embedding` initialized from `N(0, init_std)`.
+pub fn Embedding.new(num_embeddings: u64, embed_dim: u64, init_std: f64, mut rng: Rng) -> Embedding fails { Error } {
+    let table = Tensor.randn([num_embeddings, embed_dim], init_std, mut rng)?
+    Embedding { table, num_embeddings, embed_dim }
+}
+
+/// Looks up a batch of integer token IDs, returning `[ids.len(), embed_dim]`.
+pub fn Embedding.forward(emb: Embedding, ids: [u64]) -> Tensor fails { Error } {
+    let total = checked_mul(ids.len(), emb.embed_dim)?
+    let data: Vec<f64> = Vec.with_capacity(total)
+    for id in ids {
+        if id >= emb.num_embeddings {
+            fail Error.IndexOutOfBounds { index: id, limit: emb.num_embeddings }
+        }
+        let off = id * emb.embed_dim
+        for j in 0..emb.embed_dim {
+            data.push(emb.table.data[off + j])
+        }
+    }
+    Tensor { dims: [ids.len(), emb.embed_dim], data }
+}
+
+/// Layer normalization across the last axis (`features`) of a 2-D tensor `[batch, features]`.
+pub struct LayerNorm {
+    pub gamma: Tensor,
+    pub beta: Tensor,
+    pub features: u64,
+    pub eps: f64,
+}
+
+/// Creates a `LayerNorm` with unit scale (`gamma = 1`), zero shift (`beta = 0`), and `eps`.
+pub fn LayerNorm.new(features: u64, eps: f64) -> LayerNorm fails { Error } {
+    if features == 0u64 { fail Error.EmptyTensor }
+    if eps <= 0.0 || !eps.is_finite() { fail Error.InvalidParam { code: 10u64 } }
+    LayerNorm {
+        gamma: Tensor.ones([features])?,
+        beta: Tensor.zeros([features])?,
+        features,
+        eps,
+    }
+}
+
+/// Normalizes each row of `x: [batch, features]` to zero mean and unit variance, then applies `gamma * x_hat + beta`.
+pub fn LayerNorm.forward(ln: LayerNorm, x: Tensor) -> Tensor fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if cols != ln.features { fail Error.ShapeMismatch { expected: ln.features, actual: cols } }
+    let out: Vec<f64> = Vec.filled(x.data.len(), 0.0)
+    let inv_c = 1.0 / cols.to_f64()
+    for i in 0..rows {
+        let off = i * cols
+        let s = 0.0
+        for j in 0..cols { s += x.data[off + j] }
+        let mean = s * inv_c
+        let v = 0.0
+        for j in 0..cols {
+            let d = x.data[off + j] - mean
+            v += d * d
+        }
+        let inv_std = 1.0 / (v * inv_c + ln.eps).sqrt()
+        for j in 0..cols {
+            let x_hat = (x.data[off + j] - mean) * inv_std
+            out[off + j] = ln.gamma.data[j] * x_hat + ln.beta.data[j]
+        }
+    }
+    Tensor { dims: [rows, cols], data: out }
+}
+
+/// Batch normalization for 2-D inputs `[batch, features]` with running mean/variance tracking.
+pub struct BatchNorm1d {
+    pub gamma: Tensor,
+    pub beta: Tensor,
+    pub running_mean: Tensor,
+    pub running_var: Tensor,
+    pub features: u64,
+    pub eps: f64,
+    pub momentum: f64,
+}
+
+/// Creates a `BatchNorm1d` layer with default `running_mean = 0` and `running_var = 1`.
+pub fn BatchNorm1d.new(features: u64, eps: f64, momentum: f64) -> BatchNorm1d fails { Error } {
+    if features == 0u64 { fail Error.EmptyTensor }
+    if eps <= 0.0 || !eps.is_finite() || momentum < 0.0 || momentum > 1.0 {
+        fail Error.InvalidParam { code: 11u64 }
+    }
+    BatchNorm1d {
+        gamma: Tensor.ones([features])?,
+        beta: Tensor.zeros([features])?,
+        running_mean: Tensor.zeros([features])?,
+        running_var: Tensor.ones([features])?,
+        features,
+        eps,
+        momentum,
+    }
+}
+
+/// Runs `BatchNorm1d`. When `training` is true, normalizes with batch statistics and updates
+/// `running_mean` / `running_var`; otherwise uses the stored running statistics.
+pub fn BatchNorm1d.forward(mut bn: BatchNorm1d, x: Tensor, training: bool) -> Tensor fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if rows == 0u64 { fail Error.EmptyTensor }
+    if cols != bn.features { fail Error.ShapeMismatch { expected: bn.features, actual: cols } }
+    let out: Vec<f64> = Vec.filled(x.data.len(), 0.0)
+    let inv_r = 1.0 / rows.to_f64()
+    for j in 0..cols {
+        let mean: f64 = if training {
+            let s = 0.0
+            for i in 0..rows { s += x.data[i * cols + j] }
+            s * inv_r
+        } else {
+            bn.running_mean.data[j]
+        }
+        let variance: f64 = if training {
+            let v = 0.0
+            for i in 0..rows {
+                let d = x.data[i * cols + j] - mean
+                v += d * d
+            }
+            v * inv_r
+        } else {
+            bn.running_var.data[j]
+        }
+        if training {
+            let m = bn.momentum
+            bn.running_mean.data[j] = (1.0 - m) * bn.running_mean.data[j] + m * mean
+            bn.running_var.data[j] = (1.0 - m) * bn.running_var.data[j] + m * variance
+        }
+        let inv_std = 1.0 / (variance + bn.eps).sqrt()
+        let g = bn.gamma.data[j]
+        let b = bn.beta.data[j]
+        for i in 0..rows {
+            let idx = i * cols + j
+            out[idx] = g * (x.data[idx] - mean) * inv_std + b
+        }
+    }
+    Tensor { dims: [rows, cols], data: out }
+}
+
+/// Inverted dropout layer (`p` = probability of zeroing each element during training).
+pub fn dropout(x: Tensor, p: f64, training: bool, mut rng: Rng) -> Tensor fails { Error } {
+    if p < 0.0 || p >= 1.0 || !p.is_finite() { fail Error.InvalidParam { code: 12u64 } }
+    if !training || p == 0.0 { return x.clone() }
+    let keep = 1.0 - p
+    let scale_f = 1.0 / keep
+    let data: Vec<f64> = Vec.with_capacity(x.data.len())
+    for v in x.data {
+        if rng.next_f64() < p { data.push(0.0) } else { data.push(v * scale_f) }
+    }
+    Tensor { dims: x.dims.clone(), data }
+}
+
+// --- Standalone loss functions ---
+
+/// Mean squared error `mean((pred - target)^2)`.
+pub fn mse_loss(pred: Tensor, target: Tensor) -> f64 fails { Error } {
+    require_same_shape(pred, target)?
+    if pred.is_empty() { fail Error.EmptyTensor }
+    let s = 0.0
+    for i in 0..pred.data.len() {
+        let d = pred.data[i] - target.data[i]
+        s += d * d
+    }
+    s / pred.data.len().to_f64()
+}
+
+/// Mean absolute error `mean(|pred - target|)`.
+pub fn mae_loss(pred: Tensor, target: Tensor) -> f64 fails { Error } {
+    require_same_shape(pred, target)?
+    if pred.is_empty() { fail Error.EmptyTensor }
+    let s = 0.0
+    for i in 0..pred.data.len() {
+        s += (pred.data[i] - target.data[i]).abs()
+    }
+    s / pred.data.len().to_f64()
+}
+
+/// Huber (smooth L1) loss with transition threshold `delta > 0`.
+pub fn huber_loss(pred: Tensor, target: Tensor, delta: f64) -> f64 fails { Error } {
+    if delta <= 0.0 || !delta.is_finite() { fail Error.InvalidParam { code: 13u64 } }
+    require_same_shape(pred, target)?
+    if pred.is_empty() { fail Error.EmptyTensor }
+    let s = 0.0
+    for i in 0..pred.data.len() {
+        let a = (pred.data[i] - target.data[i]).abs()
+        s += if a <= delta { 0.5 * a * a } else { delta * (a - 0.5 * delta) }
+    }
+    s / pred.data.len().to_f64()
+}
+
+/// Numerically stable binary cross-entropy with logits.
+pub fn bce_with_logits_loss(logits: Tensor, target: Tensor) -> f64 fails { Error } {
+    require_same_shape(logits, target)?
+    if logits.is_empty() { fail Error.EmptyTensor }
+    let s = 0.0
+    for i in 0..logits.data.len() {
+        let x = logits.data[i]
+        let pos = if x > 0.0 { x } else { 0.0 }
+        s += pos - x * target.data[i] + (-x.abs()).exp().log1p()
+    }
+    s / logits.data.len().to_f64()
+}
+
+/// Numerically stable mean cross-entropy loss over class logits `[batch, classes]`.
+pub fn cross_entropy_loss(logits: Tensor, targets: [u64]) -> f64 fails { Error } {
+    let (batch, classes) = require_2d(logits)?
+    if batch == 0u64 || classes == 0u64 { fail Error.EmptyTensor }
+    if targets.len() != batch {
+        fail Error.LengthMismatch { expected: batch, actual: targets.len() }
+    }
+    let lsm = log_softmax(logits)?
+    let s = 0.0
+    for i in 0..batch {
+        let cls = targets[i]
+        if cls >= classes { fail Error.IndexOutOfBounds { index: cls, limit: classes } }
+        s -= lsm.data[i * classes + cls]
+    }
+    s / batch.to_f64()
+}

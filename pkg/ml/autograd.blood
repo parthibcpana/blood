@@ -1,0 +1,536 @@
+/// Reverse-mode automatic differentiation (dynamic Wengert tape) over dense `Tensor` values.
+///
+/// Build a forward graph by recording operations on a `Tape`, then call `tape.backward(loss)`
+/// to compute exact gradients with respect to every recorded node (including shared / diamond
+/// subexpressions). Parameters and constants live on the same tape; only nodes marked
+/// `requires_grad: true` need gradients consumed by optimizers.
+namespace ml
+
+/// Handle to a node stored on a `Tape`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Var {
+    pub id: u64,
+}
+
+/// Recorded operation tag for reverse-mode backpropagation.
+@derive(Copy, std.Eq, std.Show)
+priv enum TapeOp {
+    Leaf,
+    Add { a: u64, b: u64 },
+    Sub { a: u64, b: u64 },
+    Mul { a: u64, b: u64 },
+    Div { a: u64, b: u64 },
+    Neg { a: u64 },
+    Sq { a: u64 },
+    Exp { a: u64 },
+    Log { a: u64 },
+    Scale { a: u64, s: u64 },
+    Relu { a: u64 },
+    LeakyRelu { a: u64, alpha_bits: u64 },
+    Sigmoid { a: u64 },
+    Tanh { a: u64 },
+    Silu { a: u64 },
+    Matmul { a: u64, b: u64 },
+    AddBiasRows { mat: u64, bias: u64 },
+    Sum { a: u64 },
+    Mean { a: u64 },
+    MseLoss { pred: u64, target: u64 },
+    BceWithLogitsLoss { logits: u64, target: u64 },
+    CrossEntropyLogits { logits: u64, target_idx: u64 },
+}
+
+priv struct TapeNode {
+    priv value: Tensor,
+    priv op: TapeOp,
+    priv requires_grad: bool,
+}
+
+/// Dynamic reverse-mode computation graph storing forward tensors and scalar metadata.
+pub struct Tape {
+    priv nodes: Vec<TapeNode>,
+    priv scalars: Vec<f64>,
+    priv target_indices: Vec<Vec<u64>>,
+}
+
+/// Creates an empty autograd tape.
+pub fn Tape.new() -> Tape {
+    Tape { nodes: [], scalars: [], target_indices: [] }
+}
+
+/// Clears all recorded nodes while keeping allocated outer vectors reusable.
+pub fn Tape.clear(mut t: Tape) {
+    t.nodes.clear()
+    t.scalars.clear()
+    t.target_indices.clear()
+}
+
+/// Number of nodes currently recorded on the tape.
+pub fn Tape.len(t: Tape) -> u64 { t.nodes.len() }
+
+priv fn Tape.check_id(t: Tape, v: Var) fails { Error } {
+    if v.id >= t.nodes.len() { fail Error.InvalidTape { id: v.id } }
+}
+
+priv fn Tape.push(mut t: Tape, value: Tensor, op: TapeOp, requires_grad: bool) -> Var {
+    let id = t.nodes.len()
+    t.nodes.push(TapeNode { value: value.clone(), op, requires_grad })
+    Var { id }
+}
+
+/// Returns a cloned copy of node `v`'s forward tensor value.
+pub fn Tape.value(t: Tape, v: Var) -> Tensor fails { Error } {
+    t.check_id(v)?
+    t.nodes[v.id].value.clone()
+}
+
+/// Returns the scalar value of a 1-element node `v`.
+pub fn Tape.item(t: Tape, v: Var) -> f64 fails { Error } {
+    t.check_id(v)?
+    t.nodes[v.id].value.item()?
+}
+
+/// Records a learnable parameter leaf node (`requires_grad: true`).
+pub fn Tape.param(mut t: Tape, value: Tensor) -> Var {
+    t.push(value, .Leaf, true)
+}
+
+/// Records a constant input leaf node (`requires_grad: false`).
+pub fn Tape.constant(mut t: Tape, value: Tensor) -> Var {
+    t.push(value, .Leaf, false)
+}
+
+priv fn Tape.need_grad1(t: Tape, a: Var) -> bool {
+    t.nodes[a.id].requires_grad
+}
+
+priv fn Tape.need_grad2(t: Tape, a: Var, b: Var) -> bool {
+    t.nodes[a.id].requires_grad || t.nodes[b.id].requires_grad
+}
+
+/// Records elementwise `a + b`.
+pub fn Tape.add(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    t.check_id(a)?; t.check_id(b)?
+    let out = add(t.nodes[a.id].value, t.nodes[b.id].value)?
+    let rg = t.need_grad2(a, b)
+    t.push(out, .Add { a: a.id, b: b.id }, rg)
+}
+
+/// Records elementwise `a - b`.
+pub fn Tape.sub(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    t.check_id(a)?; t.check_id(b)?
+    let out = sub(t.nodes[a.id].value, t.nodes[b.id].value)?
+    let rg = t.need_grad2(a, b)
+    t.push(out, .Sub { a: a.id, b: b.id }, rg)
+}
+
+/// Records elementwise `a * b`.
+pub fn Tape.mul(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    t.check_id(a)?; t.check_id(b)?
+    let out = mul(t.nodes[a.id].value, t.nodes[b.id].value)?
+    let rg = t.need_grad2(a, b)
+    t.push(out, .Mul { a: a.id, b: b.id }, rg)
+}
+
+/// Records elementwise `a / b`.
+pub fn Tape.div(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    t.check_id(a)?; t.check_id(b)?
+    let out = div(t.nodes[a.id].value, t.nodes[b.id].value)?
+    let rg = t.need_grad2(a, b)
+    t.push(out, .Div { a: a.id, b: b.id }, rg)
+}
+
+/// Records elementwise `-a`.
+pub fn Tape.neg(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = neg(t.nodes[a.id].value)
+    let rg = t.need_grad1(a)
+    t.push(out, .Neg { a: a.id }, rg)
+}
+
+/// Records elementwise `a^2`.
+pub fn Tape.sq(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = sq(t.nodes[a.id].value)
+    let rg = t.need_grad1(a)
+    t.push(out, .Sq { a: a.id }, rg)
+}
+
+/// Records elementwise `exp(a)`.
+pub fn Tape.exp(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = exp_t(t.nodes[a.id].value)
+    let rg = t.need_grad1(a)
+    t.push(out, .Exp { a: a.id }, rg)
+}
+
+/// Records elementwise `ln(a)`.
+pub fn Tape.log(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = log_t(t.nodes[a.id].value)
+    let rg = t.need_grad1(a)
+    t.push(out, .Log { a: a.id }, rg)
+}
+
+/// Records scalar multiplication `s * a`.
+pub fn Tape.scale(mut t: Tape, a: Var, s: f64) -> Var fails { Error } {
+    t.check_id(a)?
+    let si = t.scalars.len()
+    t.scalars.push(s)
+    let out = scale(t.nodes[a.id].value, s)
+    let rg = t.need_grad1(a)
+    t.push(out, .Scale { a: a.id, s: si }, rg)
+}
+
+/// Records elementwise `relu(a)`.
+pub fn Tape.relu(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = relu(t.nodes[a.id].value)
+    let rg = t.need_grad1(a)
+    t.push(out, .Relu { a: a.id }, rg)
+}
+
+/// Records elementwise `leaky_relu(a, alpha)`.
+pub fn Tape.leaky_relu(mut t: Tape, a: Var, alpha: f64) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = leaky_relu(t.nodes[a.id].value, alpha)
+    let rg = t.need_grad1(a)
+    t.push(out, .LeakyRelu { a: a.id, alpha_bits: alpha.to_bits() }, rg)
+}
+
+/// Records elementwise `sigmoid(a)`.
+pub fn Tape.sigmoid(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = sigmoid(t.nodes[a.id].value)
+    let rg = t.need_grad1(a)
+    t.push(out, .Sigmoid { a: a.id }, rg)
+}
+
+/// Records elementwise `tanh(a)`.
+pub fn Tape.tanh(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = tanh_t(t.nodes[a.id].value)
+    let rg = t.need_grad1(a)
+    t.push(out, .Tanh { a: a.id }, rg)
+}
+
+/// Records elementwise `silu(a) = a * sigmoid(a)`.
+pub fn Tape.silu(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = silu(t.nodes[a.id].value)
+    let rg = t.need_grad1(a)
+    t.push(out, .Silu { a: a.id }, rg)
+}
+
+/// Records 2-D matrix multiplication `a * b`.
+pub fn Tape.matmul(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    t.check_id(a)?; t.check_id(b)?
+    let out = matmul(t.nodes[a.id].value, t.nodes[b.id].value)?
+    let rg = t.need_grad2(a, b)
+    t.push(out, .Matmul { a: a.id, b: b.id }, rg)
+}
+
+/// Records row-broadcast bias addition `mat + bias`.
+pub fn Tape.add_bias_rows(mut t: Tape, mat: Var, bias: Var) -> Var fails { Error } {
+    t.check_id(mat)?; t.check_id(bias)?
+    let out = add_bias_rows(t.nodes[mat.id].value, t.nodes[bias.id].value)?
+    let rg = t.need_grad2(mat, bias)
+    t.push(out, .AddBiasRows { mat: mat.id, bias: bias.id }, rg)
+}
+
+/// Records scalar sum reduction of all elements in `a`.
+pub fn Tape.sum(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = Tensor.scalar(sum_all(t.nodes[a.id].value))
+    let rg = t.need_grad1(a)
+    t.push(out, .Sum { a: a.id }, rg)
+}
+
+/// Records scalar mean reduction of all elements in `a`.
+pub fn Tape.mean(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = Tensor.scalar(mean_all(t.nodes[a.id].value)?)
+    let rg = t.need_grad1(a)
+    t.push(out, .Mean { a: a.id }, rg)
+}
+
+/// Records mean squared error `mean((pred - target)^2)`.
+pub fn Tape.mse_loss(mut t: Tape, pred: Var, target: Var) -> Var fails { Error } {
+    t.check_id(pred)?; t.check_id(target)?
+    require_same_shape(t.nodes[pred.id].value, t.nodes[target.id].value)?
+    if t.nodes[pred.id].value.is_empty() { fail Error.EmptyTensor }
+    let p = t.nodes[pred.id].value
+    let y = t.nodes[target.id].value
+    let s = 0.0
+    for i in 0..p.data.len() {
+        let d = p.data[i] - y.data[i]
+        s += d * d
+    }
+    let out = Tensor.scalar(s / p.data.len().to_f64())
+    let rg = t.need_grad2(pred, target)
+    t.push(out, .MseLoss { pred: pred.id, target: target.id }, rg)
+}
+
+/// Records numerically stable binary cross-entropy with logits:
+/// `mean(max(x, 0) - x * y + ln(1 + exp(-|x|)))`.
+pub fn Tape.bce_with_logits_loss(mut t: Tape, logits: Var, target: Var) -> Var fails { Error } {
+    t.check_id(logits)?; t.check_id(target)?
+    require_same_shape(t.nodes[logits.id].value, t.nodes[target.id].value)?
+    if t.nodes[logits.id].value.is_empty() { fail Error.EmptyTensor }
+    let z = t.nodes[logits.id].value
+    let y = t.nodes[target.id].value
+    let s = 0.0
+    for i in 0..z.data.len() {
+        let x = z.data[i]
+        let pos = if x > 0.0 { x } else { 0.0 }
+        s += pos - x * y.data[i] + (-x.abs()).exp().log1p()
+    }
+    let out = Tensor.scalar(s / z.data.len().to_f64())
+    let rg = t.need_grad2(logits, target)
+    t.push(out, .BceWithLogitsLoss { logits: logits.id, target: target.id }, rg)
+}
+
+/// Records numerically stable mean cross-entropy loss over class logits `[batch, classes]`
+/// and integer class targets `targets` of length `batch`.
+pub fn Tape.cross_entropy_logits(mut t: Tape, logits: Var, targets: [u64]) -> Var fails { Error } {
+    t.check_id(logits)?
+    let (batch, classes) = require_2d(t.nodes[logits.id].value)?
+    if batch == 0u64 || classes == 0u64 { fail Error.EmptyTensor }
+    if targets.len() != batch {
+        fail Error.LengthMismatch { expected: batch, actual: targets.len() }
+    }
+    for cls in targets {
+        if cls >= classes { fail Error.IndexOutOfBounds { index: cls, limit: classes } }
+    }
+    let lsm = log_softmax(t.nodes[logits.id].value)?
+    let s = 0.0
+    for i in 0..batch {
+        s -= lsm.data[i * classes + targets[i]]
+    }
+    let ti = t.target_indices.len()
+    t.target_indices.push(targets.to_vec())
+    let out = Tensor.scalar(s / batch.to_f64())
+    let rg = t.need_grad1(logits)
+    t.push(out, .CrossEntropyLogits { logits: logits.id, target_idx: ti }, rg)
+}
+
+priv fn accum_into(mut dst: Tensor, src: Tensor) {
+    for i in 0..dst.data.len() {
+        dst.data[i] += src.data[i]
+    }
+}
+
+/// Runs reverse-mode automatic differentiation starting from scalar node `loss`.
+///
+/// Returns a vector of gradient tensors indexed by `Var.id` (`grads[v.id]`).
+pub fn Tape.backward(t: Tape, loss: Var) -> Vec<Tensor> fails { Error } {
+    t.check_id(loss)?
+    let loss_val = t.nodes[loss.id].value
+    if loss_val.data.len() != 1u64 {
+        fail Error.ShapeMismatch { expected: 1u64, actual: loss_val.data.len() }
+    }
+    let n = t.nodes.len()
+    let grads: Vec<Tensor> = Vec.with_capacity(n)
+    for i in 0..n {
+        grads.push(Tensor.zeros_like(t.nodes[i].value))
+    }
+    grads[loss.id].data[0] = 1.0
+
+    let idx = loss.id + 1u64
+    while idx > 0u64 {
+        idx -= 1u64
+        if !t.nodes[idx].requires_grad { continue }
+        let go = grads[idx].clone()
+        match t.nodes[idx].op {
+            .Leaf => (),
+            .Add { a, b } => {
+                if t.nodes[a].requires_grad { accum_into(mut grads[a], go) }
+                if t.nodes[b].requires_grad { accum_into(mut grads[b], go) }
+            },
+            .Sub { a, b } => {
+                if t.nodes[a].requires_grad { accum_into(mut grads[a], go) }
+                if t.nodes[b].requires_grad {
+                    for k in 0..go.data.len() { grads[b].data[k] -= go.data[k] }
+                }
+            },
+            .Mul { a, b } => {
+                let va = t.nodes[a].value
+                let vb = t.nodes[b].value
+                if t.nodes[a].requires_grad {
+                    for k in 0..go.data.len() { grads[a].data[k] += go.data[k] * vb.data[k] }
+                }
+                if t.nodes[b].requires_grad {
+                    for k in 0..go.data.len() { grads[b].data[k] += go.data[k] * va.data[k] }
+                }
+            },
+            .Div { a, b } => {
+                let va = t.nodes[a].value
+                let vb = t.nodes[b].value
+                if t.nodes[a].requires_grad {
+                    for k in 0..go.data.len() { grads[a].data[k] += go.data[k] / vb.data[k] }
+                }
+                if t.nodes[b].requires_grad {
+                    for k in 0..go.data.len() {
+                        let bv = vb.data[k]
+                        grads[b].data[k] -= go.data[k] * va.data[k] / (bv * bv)
+                    }
+                }
+            },
+            .Neg { a } => {
+                if t.nodes[a].requires_grad {
+                    for k in 0..go.data.len() { grads[a].data[k] -= go.data[k] }
+                }
+            },
+            .Sq { a } => {
+                if t.nodes[a].requires_grad {
+                    let va = t.nodes[a].value
+                    for k in 0..go.data.len() { grads[a].data[k] += go.data[k] * 2.0 * va.data[k] }
+                }
+            },
+            .Exp { a } => {
+                if t.nodes[a].requires_grad {
+                    let vo = t.nodes[idx].value
+                    for k in 0..go.data.len() { grads[a].data[k] += go.data[k] * vo.data[k] }
+                }
+            },
+            .Log { a } => {
+                if t.nodes[a].requires_grad {
+                    let va = t.nodes[a].value
+                    for k in 0..go.data.len() { grads[a].data[k] += go.data[k] / va.data[k] }
+                }
+            },
+            .Scale { a, s } => {
+                if t.nodes[a].requires_grad {
+                    let sv = t.scalars[s]
+                    for k in 0..go.data.len() { grads[a].data[k] += go.data[k] * sv }
+                }
+            },
+            .Relu { a } => {
+                if t.nodes[a].requires_grad {
+                    let va = t.nodes[a].value
+                    for k in 0..go.data.len() {
+                        if va.data[k] > 0.0 { grads[a].data[k] += go.data[k] }
+                    }
+                }
+            },
+            .LeakyRelu { a, alpha_bits } => {
+                if t.nodes[a].requires_grad {
+                    let alpha = std.f64.from_bits(alpha_bits)
+                    let va = t.nodes[a].value
+                    for k in 0..go.data.len() {
+                        let slope = if va.data[k] > 0.0 { 1.0 } else { alpha }
+                        grads[a].data[k] += go.data[k] * slope
+                    }
+                }
+            },
+            .Sigmoid { a } => {
+                if t.nodes[a].requires_grad {
+                    let vo = t.nodes[idx].value
+                    for k in 0..go.data.len() {
+                        let s = vo.data[k]
+                        grads[a].data[k] += go.data[k] * s * (1.0 - s)
+                    }
+                }
+            },
+            .Tanh { a } => {
+                if t.nodes[a].requires_grad {
+                    let vo = t.nodes[idx].value
+                    for k in 0..go.data.len() {
+                        let th = vo.data[k]
+                        grads[a].data[k] += go.data[k] * (1.0 - th * th)
+                    }
+                }
+            },
+            .Silu { a } => {
+                if t.nodes[a].requires_grad {
+                    let va = t.nodes[a].value
+                    for k in 0..go.data.len() {
+                        let x = va.data[k]
+                        let sg = sigmoid_scalar(x)
+                        grads[a].data[k] += go.data[k] * sg * (1.0 + x * (1.0 - sg))
+                    }
+                }
+            },
+            .Matmul { a, b } => {
+                let va = t.nodes[a].value
+                let vb = t.nodes[b].value
+                if t.nodes[a].requires_grad {
+                    let da = matmul_a_bt(go, vb)?
+                    accum_into(mut grads[a], da)
+                }
+                if t.nodes[b].requires_grad {
+                    let db = matmul_at_b(va, go)?
+                    accum_into(mut grads[b], db)
+                }
+            },
+            .AddBiasRows { mat, bias } => {
+                if t.nodes[mat].requires_grad { accum_into(mut grads[mat], go) }
+                if t.nodes[bias].requires_grad {
+                    let db = sum_axis(go, 0u64)?
+                    accum_into(mut grads[bias], db)
+                }
+            },
+            .Sum { a } => {
+                if t.nodes[a].requires_grad {
+                    let gs = go.data[0]
+                    for k in 0..grads[a].data.len() { grads[a].data[k] += gs }
+                }
+            },
+            .Mean { a } => {
+                if t.nodes[a].requires_grad {
+                    let gs = go.data[0] / grads[a].data.len().to_f64()
+                    for k in 0..grads[a].data.len() { grads[a].data[k] += gs }
+                }
+            },
+            .MseLoss { pred, target } => {
+                let vp = t.nodes[pred].value
+                let vy = t.nodes[target].value
+                let scale_f = go.data[0] * 2.0 / vp.data.len().to_f64()
+                if t.nodes[pred].requires_grad {
+                    for k in 0..vp.data.len() {
+                        grads[pred].data[k] += scale_f * (vp.data[k] - vy.data[k])
+                    }
+                }
+                if t.nodes[target].requires_grad {
+                    for k in 0..vp.data.len() {
+                        grads[target].data[k] -= scale_f * (vp.data[k] - vy.data[k])
+                    }
+                }
+            },
+            .BceWithLogitsLoss { logits, target } => {
+                let vz = t.nodes[logits].value
+                let vy = t.nodes[target].value
+                let inv_n = go.data[0] / vz.data.len().to_f64()
+                if t.nodes[logits].requires_grad {
+                    for k in 0..vz.data.len() {
+                        let sg = sigmoid_scalar(vz.data[k])
+                        grads[logits].data[k] += inv_n * (sg - vy.data[k])
+                    }
+                }
+                if t.nodes[target].requires_grad {
+                    for k in 0..vz.data.len() {
+                        grads[target].data[k] -= inv_n * vz.data[k]
+                    }
+                }
+            },
+            .CrossEntropyLogits { logits, target_idx } => {
+                if t.nodes[logits].requires_grad {
+                    let vz = t.nodes[logits].value
+                    let rows = vz.dims[0]
+                    let cols = vz.dims[1]
+                    let probs = softmax(vz)?
+                    let targets = t.target_indices[target_idx]
+                    let inv_b = go.data[0] / rows.to_f64()
+                    for i in 0..rows {
+                        let off = i * cols
+                        let cls = targets[i]
+                        for j in 0..cols {
+                            let y = if j == cls { 1.0 } else { 0.0 }
+                            grads[logits].data[off + j] += inv_b * (probs.data[off + j] - y)
+                        }
+                    }
+                }
+            },
+        }
+    }
+    grads
+}

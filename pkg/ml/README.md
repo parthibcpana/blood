@@ -1,0 +1,50 @@
+# ml
+
+Pure-Blood tensor, linear algebra, reverse-mode autograd, neural network layers, optimizers, learning-rate schedulers, and evaluation metrics (`namespace ml`).
+
+- **Zero FFI, `caps: []`:** depends only on `std`.
+- **Explicit errors:** every shape mismatch, rank mismatch, invalid axis, out-of-bounds index, overflowing dimension product, or invalid tape node fails with `ml.Error`.
+- **Dynamic reverse-mode autograd:** record forward operations on `ml.Tape`, then call `tape.backward(loss)` for exact gradients across shared and diamond graphs.
+
+## Quick start
+
+```blood
+namespace demo
+
+pub fn xor_demo() -> f64 fails { ml.Error } {
+    let rng = ml.Rng.new(42u64)
+    let l1 = ml.Linear.new(2u64, 8u64, mut rng)?
+    let l2 = ml.Linear.new(8u64, 1u64, mut rng)?
+    let x = ml.Tensor.mat2(4u64, 2u64, [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])?
+    let y = ml.Tensor.mat2(4u64, 1u64, [0.0, 1.0, 1.0, 0.0])?
+    let opt = ml.Adam.new(0.05)?
+    let last_loss = 0.0
+    for _ in 0..400 {
+        let tape = ml.Tape.new()
+        let (h_lin, w1, b1) = l1.forward_tape(mut tape, tape.constant(x))?
+        let (logits, w2, b2) = l2.forward_tape(mut tape, tape.tanh(h_lin)?)?
+        let loss = tape.bce_with_logits_loss(logits, tape.constant(y))?
+        last_loss = tape.item(loss)?
+        let grads = tape.backward(loss)?
+        opt.next_step()
+        opt.step_param(0u64, mut l1.weight, grads[w1.id])?
+        opt.step_param(1u64, mut l1.bias, grads[b1.id])?
+        opt.step_param(2u64, mut l2.weight, grads[w2.id])?
+        opt.step_param(3u64, mut l2.bias, grads[b2.id])?
+    }
+    last_loss
+}
+```
+
+## Modules
+
+| File | Contents |
+|---|---|
+| `ml.blood` | `Error`, `Tensor`, checked shape math, deterministic `Rng` (xorshift64* + Box-Muller) |
+| `tensor.blood` | Constructors (`zeros`, `ones`, `filled`, `eye`, `arange`, `linspace`, `uniform`, `randn`, `xavier_uniform`, `he_normal`), indexing, `reshape`, `flatten`, `transpose`, `slice_rows`, `concat_rows`, `stack_rows`, `eq_approx` |
+| `ops.blood` | Elementwise arithmetic, activations (`relu`, `leaky_relu`, `sigmoid`, `tanh_t`, `silu`, `gelu`), numerically stable `softmax` and `log_softmax`, global and axis reductions, `add_bias_rows` |
+| `linalg.blood` | `dot`, `matvec`, `outer`, cache-friendly `i-k-j` `matmul`, `matmul_at_b`, `matmul_a_bt`, `batch_matmul`, `trace`, `cosine_similarity` |
+| `autograd.blood` | Dynamic Wengert `Tape`, `Var`, `backward()` across all recorded ops including `mse_loss`, `bce_with_logits_loss`, and `cross_entropy_logits` |
+| `nn.blood` | `Activation`, `Linear`, `Embedding`, `LayerNorm`, `BatchNorm1d`, `dropout`, standalone losses (`mse_loss`, `mae_loss`, `huber_loss`, `bce_with_logits_loss`, `cross_entropy_loss`) |
+| `optim.blood` | `Sgd` (momentum + L2 weight decay), `Adam`, `AdamW` (decoupled weight decay), `RmsProp`, `clip_grad_norm`, `step_lr`, `cosine_annealing_lr` |
+| `metrics.blood` | `accuracy`, `binary_accuracy`, `precision_recall_f1`, `confusion_matrix`, `rmse`, `r2_score`, `shuffled_indices`, `select_rows` |

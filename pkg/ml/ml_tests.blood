@@ -1,0 +1,271 @@
+namespace ml
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    let d = (a - b).abs()
+    !d.is_nan() && d <= tol
+}
+
+test "tensor constructors, shape checks, reshape, transpose, slice, concat, and stack" {
+    let z = Tensor.zeros([2u64, 3u64])?
+    assert z.rank() == 2u64 && z.numel() == 6u64 && !z.is_empty()
+    assert z.get2(1u64, 2u64)? == 0.0
+
+    let eye = Tensor.eye(3u64)?
+    assert eye.get2(0u64, 0u64)? == 1.0 && eye.get2(1u64, 1u64)? == 1.0 && eye.get2(0u64, 2u64)? == 0.0
+
+    let ar = Tensor.arange(0.0, 5.0, 1.0)?
+    assert ar.numel() == 5u64 && ar.get_flat(4u64)? == 4.0
+
+    let ls = Tensor.linspace(0.0, 10.0, 5u64)
+    assert approx_eq(ls.get_flat(2u64)?, 5.0, 1e-12)
+
+    let m = Tensor.mat2(2u64, 3u64, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let mt = m.transpose()?
+    assert mt.dims[0] == 3u64 && mt.dims[1] == 2u64
+    assert mt.get2(2u64, 0u64)? == 3.0 && mt.get2(1u64, 1u64)? == 5.0
+
+    let r = m.reshape([3u64, 2u64])?
+    assert r.get2(1u64, 1u64)? == 4.0
+
+    let s = m.slice_rows(1u64, 2u64)?
+    assert s.dims[0] == 1u64 && s.get2(0u64, 0u64)? == 4.0
+
+    let c = Tensor.concat_rows(s, s)?
+    assert c.dims[0] == 2u64 && c.get2(1u64, 2u64)? == 6.0
+
+    let r0 = Tensor.vec1([1.0, 2.0])
+    let r1 = Tensor.vec1([3.0, 4.0])
+    let st = Tensor.stack_rows([r0, r1])?
+    assert st.dims[0] == 2u64 && st.get2(1u64, 0u64)? == 3.0
+
+    assert (try Tensor.mat2(2u64, 2u64, [1.0, 2.0])) is .Err(.ShapeMismatch { .. })
+    assert (try m.get2(5u64, 0u64)) is .Err(.IndexOutOfBounds { .. })
+    assert (try Tensor.from_vec([std.u64.MAX, 2u64], [])) is .Err(.DimensionOverflow)
+}
+
+test "activations, numerically stable softmax, log_softmax, and reductions" {
+    let x = Tensor.mat2(2u64, 3u64, [1000.0, 1001.0, 1002.0, -5.0, 0.0, 5.0])?
+    let sm = softmax(x)?
+    let row0_sum = sm.get2(0u64, 0u64)? + sm.get2(0u64, 1u64)? + sm.get2(0u64, 2u64)?
+    let row1_sum = sm.get2(1u64, 0u64)? + sm.get2(1u64, 1u64)? + sm.get2(1u64, 2u64)?
+    assert approx_eq(row0_sum, 1.0, 1e-12) && approx_eq(row1_sum, 1.0, 1e-12)
+
+    let lsm = log_softmax(x)?
+    assert approx_eq(lsm.get2(0u64, 2u64)?.exp(), sm.get2(0u64, 2u64)?, 1e-12)
+
+    let v = Tensor.vec1([-2.0, 0.0, 3.0])
+    assert relu(v).get_flat(0u64)? == 0.0 && relu(v).get_flat(2u64)? == 3.0
+    assert approx_eq(leaky_relu(v, 0.1).get_flat(0u64)?, -0.2, 1e-12)
+    assert approx_eq(sigmoid(Tensor.scalar(0.0)).item()?, 0.5, 1e-12)
+    assert approx_eq(silu(Tensor.scalar(0.0)).item()?, 0.0, 1e-12)
+    assert approx_eq(gelu(Tensor.scalar(0.0)).item()?, 0.0, 1e-12)
+    assert argmax(v)? == 2u64 && argmin(v)? == 0u64
+    assert approx_eq(sum_all(v), 1.0, 1e-12)
+    assert approx_eq(mean_all(v)?, 1.0 / 3.0, 1e-12)
+
+    let sa0 = sum_axis(Tensor.mat2(2u64, 2u64, [1.0, 2.0, 3.0, 4.0])?, 0u64)?
+    assert approx_eq(sa0.get_flat(0u64)?, 4.0, 1e-12) && approx_eq(sa0.get_flat(1u64)?, 6.0, 1e-12)
+    let ma1 = mean_axis(Tensor.mat2(2u64, 2u64, [1.0, 2.0, 3.0, 4.0])?, 1u64)?
+    assert approx_eq(ma1.get_flat(0u64)?, 1.5, 1e-12) && approx_eq(ma1.get_flat(1u64)?, 3.5, 1e-12)
+}
+
+test "linalg kernels match exact reference values" {
+    let u = Tensor.vec1([1.0, 2.0, 3.0])
+    let v = Tensor.vec1([4.0, -5.0, 6.0])
+    assert approx_eq(dot(u, v)?, 12.0, 1e-12)
+
+    let a = Tensor.mat2(2u64, 3u64, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let b = Tensor.mat2(3u64, 2u64, [7.0, 8.0, 9.0, 10.0, 11.0, 12.0])?
+    let c = matmul(a, b)?
+    assert approx_eq(c.get2(0u64, 0u64)?, 58.0, 1e-12)
+    assert approx_eq(c.get2(0u64, 1u64)?, 64.0, 1e-12)
+    assert approx_eq(c.get2(1u64, 0u64)?, 139.0, 1e-12)
+    assert approx_eq(c.get2(1u64, 1u64)?, 154.0, 1e-12)
+
+    assert Tensor.eq_approx(matmul_at_b(a.transpose()?, b)?, c, 1e-12)
+    assert Tensor.eq_approx(matmul_a_bt(a, b.transpose()?)?, c, 1e-12)
+
+    let mv = matvec(a, Tensor.vec1([1.0, 0.0, -1.0]))?
+    assert approx_eq(mv.get_flat(0u64)?, -2.0, 1e-12) && approx_eq(mv.get_flat(1u64)?, -2.0, 1e-12)
+
+    let out = outer(Tensor.vec1([2.0, 3.0]), Tensor.vec1([5.0, 7.0]))?
+    assert approx_eq(out.get2(1u64, 1u64)?, 21.0, 1e-12)
+    assert approx_eq(trace(out)?, 31.0, 1e-12)
+    assert approx_eq(cosine_similarity(u, u)?, 1.0, 1e-12)
+
+    let ba = Tensor.from_vec([2u64, 2u64, 2u64], [1.0, 2.0, 3.0, 4.0, 2.0, 0.0, 0.0, 2.0])?
+    let bb = Tensor.from_vec([2u64, 2u64, 2u64], [1.0, 0.0, 0.0, 1.0, 5.0, 6.0, 7.0, 8.0])?
+    let bc = batch_matmul(ba, bb)?
+    assert approx_eq(bc.get_flat(3u64)?, 4.0, 1e-12)
+    assert approx_eq(bc.get_flat(4u64)?, 10.0, 1e-12)
+}
+
+test "autograd backward matches central finite differences on composite graph" {
+    let x0 = Tensor.mat2(2u64, 2u64, [0.5, -0.3, 1.1, 0.7])?
+    let w0 = Tensor.mat2(2u64, 2u64, [0.4, -0.6, 0.8, 0.2])?
+    let b0 = Tensor.vec1([0.1, -0.2])
+    let y0 = Tensor.mat2(2u64, 2u64, [1.0, 0.0, 0.0, 1.0])?
+
+    let tape = Tape.new()
+    let xv = tape.constant(x0)
+    let wv = tape.param(w0)
+    let bv = tape.param(b0)
+    let yv = tape.constant(y0)
+    let mm = tape.matmul(xv, wv)?
+    let lin = tape.add_bias_rows(mm, bv)?
+    let h = tape.tanh(lin)?
+    let s = tape.silu(h)?
+    let e = tape.exp(tape.scale(h, 0.2)?)?
+    let comb = tape.add(s, e)?
+    let loss = tape.mse_loss(comb, yv)?
+    let grads = tape.backward(loss)?
+
+    let eps = 1e-6
+    for idx in 0..w0.data.len() {
+        let wp = w0.clone(); wp.data[idx] += eps
+        let wm = w0.clone(); wm.data[idx] -= eps
+        let tp = Tape.new()
+        let lp = tp.mse_loss(tp.add(tp.silu(tp.tanh(tp.add_bias_rows(tp.matmul(tp.constant(x0), tp.param(wp))?, tp.param(b0))?)?)?, tp.exp(tp.scale(tp.tanh(tp.add_bias_rows(tp.matmul(tp.constant(x0), tp.param(wp))?, tp.param(b0))?)?, 0.2)?)?)?, tp.constant(y0))?
+        let tm = Tape.new()
+        let lm = tm.mse_loss(tm.add(tm.silu(tm.tanh(tm.add_bias_rows(tm.matmul(tm.constant(x0), tm.param(wm))?, tm.param(b0))?)?)?, tm.exp(tm.scale(tm.tanh(tm.add_bias_rows(tm.matmul(tm.constant(x0), tm.param(wm))?, tm.param(b0))?)?, 0.2)?)?)?, tm.constant(y0))?
+        let num = (tp.item(lp)? - tm.item(lm)?) / (2.0 * eps)
+        assert approx_eq(grads[wv.id].data[idx], num, 1e-5)
+    }
+    for idx in 0..b0.data.len() {
+        let bp = b0.clone(); bp.data[idx] += eps
+        let bm = b0.clone(); bm.data[idx] -= eps
+        let tp = Tape.new()
+        let hp = tp.tanh(tp.add_bias_rows(tp.matmul(tp.constant(x0), tp.param(w0))?, tp.param(bp))?)?
+        let lp = tp.mse_loss(tp.add(tp.silu(hp)?, tp.exp(tp.scale(hp, 0.2)?)?)?, tp.constant(y0))?
+        let tm = Tape.new()
+        let hm = tm.tanh(tm.add_bias_rows(tm.matmul(tm.constant(x0), tm.param(w0))?, tm.param(bm))?)?
+        let lm = tm.mse_loss(tm.add(tm.silu(hm)?, tm.exp(tm.scale(hm, 0.2)?)?)?, tm.constant(y0))?
+        let num = (tp.item(lp)? - tm.item(lm)?) / (2.0 * eps)
+        assert approx_eq(grads[bv.id].data[idx], num, 1e-5)
+    }
+}
+
+test "autograd cross_entropy_logits and bce_with_logits_loss gradients match finite differences" {
+    let logits = Tensor.mat2(2u64, 3u64, [0.5, -0.2, 1.3, -1.0, 0.4, 0.1])?
+    let targets: [u64; 2] = [2u64, 1u64]
+    let tape = Tape.new()
+    let lv = tape.param(logits)
+    let ce = tape.cross_entropy_logits(lv, targets)?
+    let grads = tape.backward(ce)?
+    let eps = 1e-6
+    for i in 0..logits.data.len() {
+        let lp = logits.clone(); lp.data[i] += eps
+        let lm = logits.clone(); lm.data[i] -= eps
+        let num = (cross_entropy_loss(lp, targets)? - cross_entropy_loss(lm, targets)?) / (2.0 * eps)
+        assert approx_eq(grads[lv.id].data[i], num, 1e-5)
+    }
+
+    let bt = Tensor.mat2(2u64, 3u64, [1.0, 0.0, 1.0, 0.0, 1.0, 0.0])?
+    let t2 = Tape.new()
+    let lv2 = t2.param(logits)
+    let bce = t2.bce_with_logits_loss(lv2, t2.constant(bt))?
+    let g2 = t2.backward(bce)?
+    for i in 0..logits.data.len() {
+        let lp = logits.clone(); lp.data[i] += eps
+        let lm = logits.clone(); lm.data[i] -= eps
+        let num = (bce_with_logits_loss(lp, bt)? - bce_with_logits_loss(lm, bt)?) / (2.0 * eps)
+        assert approx_eq(g2[lv2.id].data[i], num, 1e-5)
+    }
+}
+
+test "end-to-end linear regression converges with SGD" {
+    let x = Tensor.mat2(5u64, 1u64, [0.0, 1.0, 2.0, 3.0, 4.0])?
+    let y = Tensor.mat2(5u64, 1u64, [3.0, 5.0, 7.0, 9.0, 11.0])?
+    let w = Tensor.zeros([1u64, 1u64])?
+    let b = Tensor.zeros([1u64])?
+    let opt = Sgd.new(0.05, 0.9, 0.0)?
+    let last_loss = 1e9
+    for _ in 0..200 {
+        let tape = Tape.new()
+        let wv = tape.param(w)
+        let bv = tape.param(b)
+        let pred = tape.add_bias_rows(tape.matmul(tape.constant(x), wv)?, bv)?
+        let loss = tape.mse_loss(pred, tape.constant(y))?
+        last_loss = tape.item(loss)?
+        let grads = tape.backward(loss)?
+        opt.step_param(0u64, mut w, grads[wv.id])?
+        opt.step_param(1u64, mut b, grads[bv.id])?
+    }
+    assert last_loss < 1e-4
+    assert approx_eq(w.get2(0u64, 0u64)?, 2.0, 0.02)
+    assert approx_eq(b.get_flat(0u64)?, 3.0, 0.02)
+    let preds = add_bias_rows(matmul(x, w)?, b)?
+    assert r2_score(preds, y)? > 0.9999
+}
+
+test "end-to-end 2-layer MLP solves XOR with Adam" {
+    let rng = Rng.new(42u64)
+    let l1 = Linear.new(2u64, 8u64, mut rng)?
+    let l2 = Linear.new(8u64, 1u64, mut rng)?
+    let x = Tensor.mat2(4u64, 2u64, [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])?
+    let y = Tensor.mat2(4u64, 1u64, [0.0, 1.0, 1.0, 0.0])?
+    let opt = Adam.new(0.05)?
+    let last_loss = 1e9
+    for _ in 0..400 {
+        let tape = Tape.new()
+        let xv = tape.constant(x)
+        let (h_lin, w1v, b1v) = l1.forward_tape(mut tape, xv)?
+        let h = tape.tanh(h_lin)?
+        let (logits, w2v, b2v) = l2.forward_tape(mut tape, h)?
+        let loss = tape.bce_with_logits_loss(logits, tape.constant(y))?
+        last_loss = tape.item(loss)?
+        let grads = tape.backward(loss)?
+        opt.next_step()
+        opt.step_param(0u64, mut l1.weight, grads[w1v.id])?
+        opt.step_param(1u64, mut l1.bias, grads[b1v.id])?
+        opt.step_param(2u64, mut l2.weight, grads[w2v.id])?
+        opt.step_param(3u64, mut l2.bias, grads[b2v.id])?
+    }
+    assert last_loss < 0.02
+    let h_eval = tanh_t(l1.forward(x)?)
+    let out_logits = l2.forward(h_eval)?
+    assert binary_accuracy(out_logits, y, 0.0)? == 1.0
+}
+
+test "LayerNorm, BatchNorm1d, Embedding, dropout, clipping, schedulers, and metrics" {
+    let ln = LayerNorm.new(4u64, 1e-5)?
+    let x = Tensor.mat2(2u64, 4u64, [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0])?
+    let y = ln.forward(x)?
+    let rm = mean_axis(y, 1u64)?
+    assert approx_eq(rm.get_flat(0u64)?, 0.0, 1e-5) && approx_eq(rm.get_flat(1u64)?, 0.0, 1e-5)
+
+    let bn = BatchNorm1d.new(4u64, 1e-5, 0.1)?
+    let b_tr = bn.forward(x, true)?
+    let b_ev = bn.forward(x, false)?
+    assert b_tr.dims[0] == 2u64 && b_ev.dims[1] == 4u64
+
+    let rng = Rng.new(7u64)
+    let emb = Embedding.new(10u64, 3u64, 0.5, mut rng)?
+    let ev = emb.forward([1u64, 4u64, 9u64])?
+    assert ev.dims[0] == 3u64 && ev.dims[1] == 3u64
+
+    let d_eval = dropout(x, 0.5, false, mut rng)?
+    assert Tensor.eq_approx(d_eval, x, 1e-12)
+
+    let gs: Vec<Tensor> = [Tensor.vec1([3.0, 4.0])]
+    let norm = clip_grad_norm(mut gs, 2.5)?
+    assert approx_eq(norm, 5.0, 1e-12)
+    assert approx_eq(norm2(gs[0]), 2.5, 1e-6)
+
+    assert approx_eq(step_lr(0.1, 10u64, 5u64, 0.5)?, 0.025, 1e-12)
+    assert approx_eq(cosine_annealing_lr(1.0, 0.0, 0u64, 100u64)?, 1.0, 1e-12)
+    assert approx_eq(cosine_annealing_lr(1.0, 0.0, 100u64, 100u64)?, 0.0, 1e-12)
+
+    let preds: [u64; 4] = [0u64, 1u64, 1u64, 0u64]
+    let tgts: [u64; 4] = [0u64, 1u64, 0u64, 0u64]
+    assert approx_eq(accuracy(preds, tgts)?, 0.75, 1e-12)
+    let (p, r, f1) = precision_recall_f1(preds, tgts, 1u64)?
+    assert approx_eq(p, 0.5, 1e-12) && approx_eq(r, 1.0, 1e-12) && approx_eq(f1, 2.0 / 3.0, 1e-12)
+    let cm = confusion_matrix(preds, tgts, 2u64)?
+    assert cm[0] == 2u64 && cm[1] == 1u64 && cm[3] == 1u64
+
+    let perm = shuffled_indices(5u64, mut rng)
+    assert perm.len() == 5u64
+    let gathered = select_rows(x, [1u64, 0u64])?
+    assert approx_eq(gathered.get2(0u64, 0u64)?, 10.0, 1e-12)
+}

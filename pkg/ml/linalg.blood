@@ -1,0 +1,158 @@
+/// Row-major linear algebra kernels (`dot`, `matvec`, `matmul`, transposes, `outer`, `batch_matmul`).
+namespace ml
+
+/// Inner product of two equal-length 1-D tensors.
+pub fn dot(a: Tensor, b: Tensor) -> f64 fails { Error } {
+    let n1 = require_1d(a)?
+    let n2 = require_1d(b)?
+    if n1 != n2 { fail Error.ShapeMismatch { expected: n1, actual: n2 } }
+    let s = 0.0
+    for i in 0..n1 { s = std.f64.fma(a.data[i], b.data[i], s) }
+    s
+}
+
+/// Matrix-vector product `y = A * x` for `A: [m, k]` and `x: [k]`.
+pub fn matvec(a: Tensor, x: Tensor) -> Tensor fails { Error } {
+    let (m, k) = require_2d(a)?
+    let xlen = require_1d(x)?
+    if k != xlen { fail Error.ShapeMismatch { expected: k, actual: xlen } }
+    let out: Vec<f64> = Vec.filled(m, 0.0)
+    for i in 0..m {
+        let off = i * k
+        let s = 0.0
+        for j in 0..k { s = std.f64.fma(a.data[off + j], x.data[j], s) }
+        out[i] = s
+    }
+    Tensor { dims: [m], data: out }
+}
+
+/// Outer product `u * v^T` returning `[u.len, v.len]`.
+pub fn outer(u: Tensor, v: Tensor) -> Tensor fails { Error } {
+    let m = require_1d(u)?
+    let n = require_1d(v)?
+    let total = checked_mul(m, n)?
+    let out: Vec<f64> = Vec.filled(total, 0.0)
+    for i in 0..m {
+        let ui = u.data[i]
+        let off = i * n
+        for j in 0..n { out[off + j] = ui * v.data[j] }
+    }
+    Tensor { dims: [m, n], data: out }
+}
+
+/// Cache-friendly `i-k-j` matrix multiplication `C = A * B` for `A: [m, k]`, `B: [k, n]`.
+pub fn matmul(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    let (m, k1) = require_2d(a)?
+    let (k2, n) = require_2d(b)?
+    if k1 != k2 { fail Error.ShapeMismatch { expected: k1, actual: k2 } }
+    let total = checked_mul(m, n)?
+    let c: Vec<f64> = Vec.filled(total, 0.0)
+    for i in 0..m {
+        let a_row = i * k1
+        let c_row = i * n
+        for p in 0..k1 {
+            let av = a.data[a_row + p]
+            if av == 0.0 { continue }
+            let b_row = p * n
+            for j in 0..n {
+                c[c_row + j] = std.f64.fma(av, b.data[b_row + j], c[c_row + j])
+            }
+        }
+    }
+    Tensor { dims: [m, n], data: c }
+}
+
+/// Computes `A^T * B` without materializing `A^T` (`A: [k, m]`, `B: [k, n]` -> `[m, n]`).
+pub fn matmul_at_b(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    let (k1, m) = require_2d(a)?
+    let (k2, n) = require_2d(b)?
+    if k1 != k2 { fail Error.ShapeMismatch { expected: k1, actual: k2 } }
+    let total = checked_mul(m, n)?
+    let c: Vec<f64> = Vec.filled(total, 0.0)
+    for p in 0..k1 {
+        let a_row = p * m
+        let b_row = p * n
+        for i in 0..m {
+            let av = a.data[a_row + i]
+            if av == 0.0 { continue }
+            let c_row = i * n
+            for j in 0..n {
+                c[c_row + j] = std.f64.fma(av, b.data[b_row + j], c[c_row + j])
+            }
+        }
+    }
+    Tensor { dims: [m, n], data: c }
+}
+
+/// Computes `A * B^T` without materializing `B^T` (`A: [m, k]`, `B: [n, k]` -> `[m, n]`).
+pub fn matmul_a_bt(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    let (m, k1) = require_2d(a)?
+    let (n, k2) = require_2d(b)?
+    if k1 != k2 { fail Error.ShapeMismatch { expected: k1, actual: k2 } }
+    let total = checked_mul(m, n)?
+    let c: Vec<f64> = Vec.filled(total, 0.0)
+    for i in 0..m {
+        let a_row = i * k1
+        let c_row = i * n
+        for j in 0..n {
+            let b_row = j * k1
+            let s = 0.0
+            for p in 0..k1 {
+                s = std.f64.fma(a.data[a_row + p], b.data[b_row + p], s)
+            }
+            c[c_row + j] = s
+        }
+    }
+    Tensor { dims: [m, n], data: c }
+}
+
+/// Batched matrix multiplication for rank-3 tensors `A: [b, m, k]` and `B: [b, k, n]`.
+pub fn batch_matmul(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    if a.dims.len() != 3u64 { fail Error.RankMismatch { expected: 3u64, actual: a.dims.len() } }
+    if b.dims.len() != 3u64 { fail Error.RankMismatch { expected: 3u64, actual: b.dims.len() } }
+    let batch = a.dims[0]
+    let m = a.dims[1]
+    let k = a.dims[2]
+    if b.dims[0] != batch { fail Error.ShapeMismatch { expected: batch, actual: b.dims[0] } }
+    if b.dims[1] != k { fail Error.ShapeMismatch { expected: k, actual: b.dims[1] } }
+    let n = b.dims[2]
+    let out_stride = checked_mul(m, n)?
+    let a_stride = checked_mul(m, k)?
+    let b_stride = checked_mul(k, n)?
+    let total = checked_mul(batch, out_stride)?
+    let c: Vec<f64> = Vec.filled(total, 0.0)
+    for bi in 0..batch {
+        let a_base = bi * a_stride
+        let b_base = bi * b_stride
+        let c_base = bi * out_stride
+        for i in 0..m {
+            let a_row = a_base + i * k
+            let c_row = c_base + i * n
+            for p in 0..k {
+                let av = a.data[a_row + p]
+                if av == 0.0 { continue }
+                let b_row = b_base + p * n
+                for j in 0..n {
+                    c[c_row + j] = std.f64.fma(av, b.data[b_row + j], c[c_row + j])
+                }
+            }
+        }
+    }
+    Tensor { dims: [batch, m, n], data: c }
+}
+
+/// Trace (sum of diagonal entries) of a square 2-D matrix.
+pub fn trace(a: Tensor) -> f64 fails { Error } {
+    let (m, n) = require_2d(a)?
+    if m != n { fail Error.ShapeMismatch { expected: m, actual: n } }
+    let s = 0.0
+    for i in 0..m { s += a.data[i * n + i] }
+    s
+}
+
+/// Cosine similarity between two equal-length 1-D vectors (`0.0` if either norm is zero).
+pub fn cosine_similarity(a: Tensor, b: Tensor) -> f64 fails { Error } {
+    let d = dot(a, b)?
+    let denom = norm2(a) * norm2(b)
+    if denom == 0.0 { 0.0 } else { d / denom }
+}

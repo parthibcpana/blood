@@ -1,0 +1,139 @@
+/// Core types, checked shape/index arithmetic, deterministic PRNG, and error contract for `ml`.
+namespace ml
+
+/// Errors reported by tensor, linear algebra, autograd, layer, optimizer, and metric operations.
+@derive(std.Eq, std.Show, Copy)
+pub enum Error {
+    /// Two tensors or arguments had incompatible shapes for the requested operation.
+    ShapeMismatch { expected: u64, actual: u64 },
+    /// An operation required a specific tensor rank (for example, 2-D matrices for `matmul`).
+    RankMismatch { expected: u64, actual: u64 },
+    /// A flat or multi-dimensional index fell outside the tensor bounds.
+    IndexOutOfBounds { index: u64, limit: u64 },
+    /// An axis parameter fell outside `0..rank`.
+    InvalidAxis { axis: u64, rank: u64 },
+    /// An operation cannot run on an empty tensor (for example, `mean`, `argmax`, or `max`).
+    EmptyTensor,
+    /// Computing a tensor element count overflowed `u64`.
+    DimensionOverflow,
+    /// An autograd variable handle or tape graph was malformed or referenced a future node.
+    InvalidTape { id: u64 },
+    /// A hyperparameter or configuration value was invalid (for example, `lr <= 0` or empty split).
+    InvalidParam { code: u64 },
+    /// A batch or data array length mismatch occurred.
+    LengthMismatch { expected: u64, actual: u64 },
+}
+
+/// Checked multiplication returning `Error.DimensionOverflow` on overflow.
+pub fn checked_mul(a: u64, b: u64) -> u64 fails { Error } {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { fail Error.DimensionOverflow }
+    a * b
+}
+
+/// Product of all dimensions in `dims`, failing on `u64` overflow.
+pub fn shape_numel(dims: [u64]) -> u64 fails { Error } {
+    let total: u64 = 1u64
+    for d in dims {
+        total = checked_mul(total, d)?
+    }
+    total
+}
+
+/// Contiguous row-major dense tensor storing `f64` elements.
+///
+/// Invariant: `data.len()` always equals the product of `dims`.
+pub struct Tensor {
+    pub dims: Vec<u64>,
+    pub data: Vec<f64>,
+}
+
+/// Deterministic xorshift64* PRNG for reproducible weight initialization, shuffling, and dropout.
+@derive(Copy)
+pub struct Rng {
+    priv state: u64,
+}
+
+/// Creates a seeded deterministic PRNG. Seed `0` is mapped to a non-zero constant so the
+/// sequence never degenerates to all zeros.
+pub fn Rng.new(seed: u64) -> Rng {
+    let s = if seed == 0u64 { 0x9e37_79b9_7f4a_7c15u64 } else { seed }
+    Rng { state: s }
+}
+
+/// Returns the next pseudo-random `u64` in `[0, u64.MAX]`.
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    let x = r.state
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    r.state = x
+    x * 0x2545_f491_4f6c_dd1du64
+}
+
+/// Returns a uniform `f64` in `[0.0, 1.0)`.
+pub fn Rng.next_f64(mut r: Rng) -> f64 {
+    let bits = r.next_u64() >> 11u64
+    bits.to_f64() * (1.0 / 9007199254740992.0)
+}
+
+/// Returns a uniform `f64` in `[lo, hi)`.
+pub fn Rng.uniform(mut r: Rng, lo: f64, hi: f64) -> f64 {
+    lo + (hi - lo) * r.next_f64()
+}
+
+/// Returns an approximate standard normal `N(0, 1)` sample via the Box-Muller transform.
+pub fn Rng.randn(mut r: Rng) -> f64 {
+    let u1 = r.next_f64()
+    if u1 < 1e-12 { u1 = 1e-12 }
+    let u2 = r.next_f64()
+    let mag = (-2.0 * u1.ln()).sqrt()
+    mag * (6.283185307179586 * u2).cos()
+}
+
+/// Returns a random index in `[0, bound)` (returns `0` when `bound == 0`).
+pub fn Rng.index(mut r: Rng, bound: u64) -> u64 {
+    if bound == 0u64 { return 0u64 }
+    r.next_u64() % bound
+}
+
+/// Mathematical constant `pi`.
+pub const PI: f64 = 3.141592653589793
+
+/// Returns true if `a` and `b` have identical ranks and dimension sizes.
+pub fn same_shape(a: Tensor, b: Tensor) -> bool {
+    if a.dims.len() != b.dims.len() { return false }
+    for i in 0..a.dims.len() {
+        if a.dims[i] != b.dims[i] { return false }
+    }
+    true
+}
+
+/// Ensures `a` and `b` share the exact same shape.
+pub fn require_same_shape(a: Tensor, b: Tensor) fails { Error } {
+    if a.dims.len() != b.dims.len() {
+        fail Error.RankMismatch { expected: a.dims.len(), actual: b.dims.len() }
+    }
+    for i in 0..a.dims.len() {
+        if a.dims[i] != b.dims[i] {
+            fail Error.ShapeMismatch { expected: a.dims[i], actual: b.dims[i] }
+        }
+    }
+}
+
+/// Ensures `t` is a 2-D matrix and returns `(rows, cols)`.
+pub fn require_2d(t: Tensor) -> (u64, u64) fails { Error } {
+    if t.dims.len() != 2u64 {
+        fail Error.RankMismatch { expected: 2u64, actual: t.dims.len() }
+    }
+    (t.dims[0], t.dims[1])
+}
+
+/// Ensures `t` is a 1-D vector and returns its length.
+pub fn require_1d(t: Tensor) -> u64 fails { Error } {
+    if t.dims.len() != 1u64 {
+        fail Error.RankMismatch { expected: 1u64, actual: t.dims.len() }
+    }
+    t.dims[0]
+}

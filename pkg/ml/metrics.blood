@@ -1,0 +1,122 @@
+/// Evaluation metrics, confusion matrix, deterministic shuffling, and batch indexing helpers.
+namespace ml
+
+/// Classification accuracy over integer predictions and targets.
+pub fn accuracy(preds: [u64], targets: [u64]) -> f64 fails { Error } {
+    if preds.len() == 0u64 { fail Error.EmptyTensor }
+    if preds.len() != targets.len() {
+        fail Error.LengthMismatch { expected: targets.len(), actual: preds.len() }
+    }
+    let ok: u64 = 0u64
+    for i in 0..preds.len() {
+        if preds[i] == targets[i] { ok += 1u64 }
+    }
+    ok.to_f64() / preds.len().to_f64()
+}
+
+/// Binary classification accuracy using `threshold` (typically `0.5` for probabilities or `0.0` for logits).
+pub fn binary_accuracy(scores: Tensor, targets: Tensor, threshold: f64) -> f64 fails { Error } {
+    require_same_shape(scores, targets)?
+    if scores.is_empty() { fail Error.EmptyTensor }
+    let ok: u64 = 0u64
+    for i in 0..scores.data.len() {
+        let p: f64 = if scores.data[i] >= threshold { 1.0 } else { 0.0 }
+        let y: f64 = if targets.data[i] >= 0.5 { 1.0 } else { 0.0 }
+        if p == y { ok += 1u64 }
+    }
+    ok.to_f64() / scores.data.len().to_f64()
+}
+
+/// Binary precision, recall, and F1 score returned as `(precision, recall, f1)`.
+pub fn precision_recall_f1(preds: [u64], targets: [u64], positive_label: u64) -> (f64, f64, f64) fails { Error } {
+    if preds.len() == 0u64 { fail Error.EmptyTensor }
+    if preds.len() != targets.len() {
+        fail Error.LengthMismatch { expected: targets.len(), actual: preds.len() }
+    }
+    let tp: u64 = 0u64
+    let fp: u64 = 0u64
+    let fn_cnt: u64 = 0u64
+    for i in 0..preds.len() {
+        let p = preds[i] == positive_label
+        let t = targets[i] == positive_label
+        if p && t { tp += 1u64 }
+        else if p && !t { fp += 1u64 }
+        else if !p && t { fn_cnt += 1u64 }
+    }
+    let prec = if tp + fp == 0u64 { 0.0 } else { tp.to_f64() / (tp + fp).to_f64() }
+    let rec = if tp + fn_cnt == 0u64 { 0.0 } else { tp.to_f64() / (tp + fn_cnt).to_f64() }
+    let f1 = if prec + rec == 0.0 { 0.0 } else { 2.0 * prec * rec / (prec + rec) }
+    (prec, rec, f1)
+}
+
+/// Builds a `num_classes x num_classes` confusion matrix (`row = target`, `col = prediction`).
+pub fn confusion_matrix(preds: [u64], targets: [u64], num_classes: u64) -> Vec<u64> fails { Error } {
+    if num_classes == 0u64 { fail Error.EmptyTensor }
+    if preds.len() != targets.len() {
+        fail Error.LengthMismatch { expected: targets.len(), actual: preds.len() }
+    }
+    let total = checked_mul(num_classes, num_classes)?
+    let cm: Vec<u64> = Vec.filled(total, 0u64)
+    for i in 0..preds.len() {
+        let p = preds[i]
+        let t = targets[i]
+        if p >= num_classes { fail Error.IndexOutOfBounds { index: p, limit: num_classes } }
+        if t >= num_classes { fail Error.IndexOutOfBounds { index: t, limit: num_classes } }
+        cm[t * num_classes + p] += 1u64
+    }
+    cm
+}
+
+/// Root mean squared error `sqrt(mean((pred - target)^2))`.
+pub fn rmse(pred: Tensor, target: Tensor) -> f64 fails { Error } {
+    mse_loss(pred, target)?.sqrt()
+}
+
+/// Coefficient of determination `R^2 = 1 - SS_res / SS_tot`.
+pub fn r2_score(pred: Tensor, target: Tensor) -> f64 fails { Error } {
+    require_same_shape(pred, target)?
+    if pred.is_empty() { fail Error.EmptyTensor }
+    let mean_y = mean_all(target)?
+    let ss_res = 0.0
+    let ss_tot = 0.0
+    for i in 0..pred.data.len() {
+        let dr = pred.data[i] - target.data[i]
+        let dt = target.data[i] - mean_y
+        ss_res += dr * dr
+        ss_tot += dt * dt
+    }
+    if ss_tot == 0.0 {
+        if ss_res == 0.0 { 1.0 } else { 0.0 }
+    } else {
+        1.0 - ss_res / ss_tot
+    }
+}
+
+/// Returns a deterministic Fisher-Yates shuffled permutation of `0..n`.
+pub fn shuffled_indices(n: u64, mut rng: Rng) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { idx.push(i) }
+    if n <= 1u64 { return idx }
+    let i = n - 1u64
+    while i > 0u64 {
+        let j = rng.index(i + 1u64)
+        let tmp = idx[i]
+        idx[i] = idx[j]
+        idx[j] = tmp
+        i -= 1u64
+    }
+    idx
+}
+
+/// Gathers rows listed in `indices` from a 2-D tensor `x: [rows, cols]`.
+pub fn select_rows(x: Tensor, indices: [u64]) -> Tensor fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    let total = checked_mul(indices.len(), cols)?
+    let data: Vec<f64> = Vec.with_capacity(total)
+    for r in indices {
+        if r >= rows { fail Error.IndexOutOfBounds { index: r, limit: rows } }
+        let off = r * cols
+        for j in 0..cols { data.push(x.data[off + j]) }
+    }
+    Tensor { dims: [indices.len(), cols], data }
+}

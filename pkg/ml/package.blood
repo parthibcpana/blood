@@ -1,0 +1,9 @@
+/// `ml`: pure-Blood tensor, linear algebra, reverse-mode autograd, neural network layers,
+/// optimizers, learning-rate schedulers, and evaluation metrics (`namespace ml`).
+///
+/// Zero FFI, `caps: []`, and no dependencies beyond `std`. All shape mismatches, out-of-bounds
+/// accesses, invalid axes, and overflowing dimension products fail explicitly with `ml.Error`.
+Package {
+    name: "ml"
+    caps: []
+}
