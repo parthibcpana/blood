@@ -632,3 +632,62 @@ fn ok_wrap_closed(o: std.Option<view u64>, d: view u64) -> view u64 { let w = Wr
     }
     assert "seal=[$bad] own=[$own_bad]" == "seal=[] own=[]"
 }
+
+test "view T coerces to T for Copy types in tuple, array, repeat-array, and Vec literals (#11655)" {
+    let body = """
+@derive(Copy, Eq) struct Pair { a: i64, b: i64 }
+struct Owned { n: i64 }
+@derive(Copy) struct CopyView { n: view u64 }
+fn ok_tuple_ret(a: view i64, b: view i64) -> (i64, i64) { (a, b) }
+fn ok_tuple_let(a: view i64) -> (i64, i64) { let t: (i64, i64) = (a, 0i64); t }
+fn ok_tuple_nested(a: view i64, b: view i64) -> ((i64, i64), i64) { ((a, b), 0i64) }
+fn ok_array_lit(a: view i64, b: view i64) -> [i64; 2] { [a, b] }
+fn ok_array_repeat(a: view i64) -> [i64; 2] { [a; 2] }
+fn ok_vec_lit(a: view i64, b: view i64) -> Vec<i64> { [a, b] }
+fn ok_copy_struct_tuple(a: view Pair, b: view Pair) -> (Pair, Pair) { (a, b) }
+fn ok_copy_struct_array(a: view Pair, b: view Pair) -> [Pair; 2] { [a, b] }
+fn ok_copy_struct_repeat(a: view Pair) -> [Pair; 2] { [a; 2] }
+fn ok_copy_struct_vec(a: view Pair, b: view Pair) -> Vec<Pair> { [a, b] }
+fn ok_plain_release(mut x: u64) -> (u64, u64) { let v: view u64 = x; let t: (u64, u64) = (v, 0u64); x = 9u64; t }
+fn bad_str_tuple(s: view str) -> (str, str) { (s, s) }
+fn bad_str_array(s: view str) -> [str; 2] { [s, s] }
+fn bad_str_repeat(s: view str) -> [str; 2] { [s; 2] }
+fn bad_str_vec(s: view str) -> Vec<str> { [s, s] }
+fn bad_noncopy_tuple(o: view Owned) -> (Owned, Owned) { (o, o) }
+fn bad_noncopy_array(o: view Owned) -> [Owned; 2] { [o, o] }
+fn bad_noncopy_repeat(o: view Owned) -> [Owned; 2] { [o; 2] }
+fn bad_noncopy_vec(o: view Owned) -> Vec<Owned> { [o, o] }
+fn bad_cv_tuple_live(mut x: u64) -> u64 { let cv = CopyView { n: x }; let vc: view CopyView = cv; let t: (CopyView, u64) = (vc, 0u64); x = 9u64; t.0.n }
+fn bad_cv_array_live(mut x: u64) -> u64 { let cv = CopyView { n: x }; let vc: view CopyView = cv; let a: [CopyView; 1] = [vc]; x = 9u64; a[0].n }
+"""
+    let src = "${blood.own.STRICT_STD}\n$body"
+    let cases = [
+        (".ok_tuple_ret", "accepted"),
+        (".ok_tuple_let", "accepted"),
+        (".ok_tuple_nested", "accepted"),
+        (".ok_array_lit", "accepted"),
+        (".ok_array_repeat", "accepted"),
+        (".ok_vec_lit", "accepted"),
+        (".ok_copy_struct_tuple", "accepted"),
+        (".ok_copy_struct_array", "accepted"),
+        (".ok_copy_struct_repeat", "accepted"),
+        (".ok_copy_struct_vec", "accepted"),
+        (".ok_plain_release", "accepted"),
+        (".bad_str_tuple", "type_mismatch"),
+        (".bad_str_array", "type_mismatch"),
+        (".bad_str_repeat", "type_mismatch"),
+        (".bad_str_vec", "type_mismatch"),
+        (".bad_noncopy_tuple", "type_mismatch"),
+        (".bad_noncopy_array", "type_mismatch"),
+        (".bad_noncopy_repeat", "type_mismatch"),
+        (".bad_noncopy_vec", "type_mismatch"),
+        (".bad_cv_tuple_live", "live_view"),
+        (".bad_cv_array_live", "live_view"),
+    ]
+    let bad = ""
+    for (name, want) in cases {
+        let got = blood.own.compile_probe_closed(src, name)?.verdict
+        if got != want { bad.push("$name=$got(want $want) ") }
+    }
+    assert "bad=[$bad]" == "bad=[]"
+}

@@ -546,6 +546,10 @@ pub fn agg_tuple(env: Env, mut s: State, r: Request, items: Vec<std.meta.Expr>) 
         }
         let m = v_mark(s)
         let n = expr(env, mut s, child(r, items[k], h))?
+        if h is .Some(want) && !ty_open(mut s, want) && !node_open(mut s, n)? {
+            n = refine_read_known(env, mut s, n, want, blood.Binder.View, items[k], r.scope)?
+            n = coerce_unview_copy(env, mut s, n, want, items[k])?
+        }
         let nt = match h {
             .Some(want) => if ty_open(mut s, want) {
                 node_ty(mut s, n)?

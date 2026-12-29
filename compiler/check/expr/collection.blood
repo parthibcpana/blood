@@ -572,7 +572,15 @@ pub fn array_elem_hint(s: State, hint: Option<blood.TyId>, at: blood.Site) -> Op
 /// Check one item, never once per copy. A diverging child is not a value operand.
 pub fn array_item(env: Env, mut s: State, r: Request, value: std.meta.Expr, elem: Option<blood.TyId>) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let n = match elem {
-        .Some(want) => flow_operand(env, mut s, r, value, want)?
+        .Some(want) => {
+            let v = expr(env, mut s, child_check(r, value, want, ExpectOrigin.Slot { site: site(value) }))?
+            if !node_open(mut s, v)? {
+                v = refine_read_known(env, mut s, v, want, blood.Binder.View, value, r.scope)?
+                v = coerce_unview_copy(env, mut s, v, want, value)?
+            }
+            let _ = elab_expect(env, mut s, v, want, Rel.Write, ExpectOrigin.Slot { site: site(value) }, blood.Code.TypeMismatch)?
+            v
+        }
         .None => expr(env, mut s, child(r, value, Option.None))?
     }
     // An inferred let can defer a bare literal, but the array needs its element
