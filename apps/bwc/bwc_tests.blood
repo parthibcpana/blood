@@ -567,6 +567,8 @@ test "render quotes filenames containing newlines on a single row like GNU wc" {
     assert render(bytes_only(), c, 1u64, "a'\n'b") == "1 'a'\\'''$'\\n'\\''b'\n"
     assert render(bytes_only(), c, 1u64, "a\nb'") == "1 'a'$'\\n''b'\\'''\n"
     assert render(bytes_only(), c, 1u64, "'a\nb'") == "1 ''\\''a'$'\\n''b'\\'''\n"
+    assert render(bytes_only(), c, 1u64, "a\t\nb") == "1 'a'$'\\t\\n''b'\n"
+    assert render(bytes_only(), c, 1u64, "a\r\nb") == "1 'a'$'\\r\\n''b'\n"
 }
 
 pub fn parse_fault(words: Vec<str>) -> Option<Fault> {

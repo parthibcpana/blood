@@ -148,11 +148,15 @@ priv fn push_wc_name(mut out: std.bytes.Bytes, name: [u8]) {
     let i: u64 = 0u64
     while i < name.len {
         let b: u8 = name[i]
-        if b == '\n' {
+        if b == '\n' || b == '\t' || b == '\r' {
             if in_q { out.push_byte('\''); in_q = false }
             out.push_str("$'")
-            while i < name.len && name[i] == '\n' {
-                out.push_str("\\n")
+            while i < name.len {
+                let cb: u8 = name[i]
+                if cb == '\n' { out.push_str("\\n") }
+                else if cb == '\t' { out.push_str("\\t") }
+                else if cb == '\r' { out.push_str("\\r") }
+                else { break }
                 i += 1u64
             }
             out.push_byte('\'')
