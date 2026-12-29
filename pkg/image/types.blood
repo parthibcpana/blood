@@ -5,7 +5,7 @@ pub const DEFAULT_MAX_PIXELS: u64 = 32_000_000
 pub const MAX_RASTER_PIXELS: u64 = 268_435_456 / 4
 /// Hard ceiling for a single 16-bit sample buffer (256 MiB at two bytes per sample).
 pub const MAX_RASTER_SAMPLES16: u64 = 268_435_456 / 2
-pub const DEFAULT_MAX_CHUNKS: u64 = 4096
+pub const DEFAULT_MAX_CHUNKS: u64 = 16_384
 pub const ABI_HEADER_BYTES: u64 = 16
 
 @derive(Eq, Show, Copy)
