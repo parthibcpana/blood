@@ -652,9 +652,9 @@ priv fn descriptor_pinned_wal(p: Pager) -> bool {
 }
 
 /// Whether the current target supports atomic OFD byte-range upgrades and
-/// downgrades on one descriptor (Linux and Darwin), matching `posix_range_lock`.
+/// downgrades on one descriptor (Linux, Android, and Darwin), matching `posix_range_lock`.
 priv fn rollback_dynamic_supported() -> bool {
-    std.os.target() is .Linux | .MacOs
+    std.os.target() is .Linux | .Android | .MacOs
 }
 
 /// Whether this pager manages rollback-mode main locks per statement/transaction.

@@ -5,9 +5,9 @@ namespace bsqlite;
 priv const GUARD_LOCK_START: u64 = 0x4000_0000
 priv const GUARD_LOCK_LEN: u64 = 512
 
-/// Only Linux and macOS can coordinate writers through SQLite's shared WAL index.
+/// Only Linux, Android, and macOS can coordinate writers through SQLite's shared WAL index.
 priv fn shared_wal_supported() -> bool {
-    std.os.target() is .Linux | .MacOs
+    std.os.target() is .Linux | .Android | .MacOs
 }
 
 /// The 32 KiB WAL shared-memory index: two 48-byte header copies, nBackfill,

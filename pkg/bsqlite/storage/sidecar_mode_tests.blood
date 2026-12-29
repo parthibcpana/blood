@@ -226,7 +226,7 @@ test "sidecar creation reads main fd mode at every sidecar site and keeps new ma
 }
 
 test "POSIX sidecars inherit 0o600 and preserve owner rw for 0o400/0o444 main modes" {
-    if !(std.os.target() is .Linux | .MacOs) { return }
+    if !(std.os.target() is .Linux | .Android | .MacOs) { return }
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.with_prefix("bsq-sidecar-mode")?
         defer std.r#test.TempDir.close_quiet(move tmp)

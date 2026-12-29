@@ -134,7 +134,7 @@ priv fn wr_copy_sources(src: str, dst: str) needs { std.sys.Fs } fails { std.sys
 
 @timeout(secs: 120)
 test "wal shm map: another package can read a borrowed map but cannot project either database field" {
-    if !(std.os.target() is .Linux | .MacOs) { return }
+    if !(std.os.target() is .Linux | .Android | .MacOs) { return }
     provide { SystemEnvFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         let compiler = std.sys.Env.var("BLOOD_WS_TEST_COMPILER") ?? ""
         assert compiler.len() != 0
