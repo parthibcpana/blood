@@ -248,9 +248,9 @@ priv struct LoadedScript {
 }
 
 /// Joins every `-e` and `-f` source in command-line order into one script. Between sources, each
-/// expression gets a synthetic trailing newline (an empty `-e ''` still occupies a line, so a
-/// following `#n` stays on line 2), and a non-empty file gets a synthetic newline only when it
-/// does not already end with a physical one. Both boundary kinds are recorded in `breaks`.
+/// expression gets a synthetic trailing newline (an empty `-e ''` or empty `-f` file still occupies
+/// a line, so a following `#n` stays on line 2), and a non-empty file gets a synthetic newline only
+/// when it does not already end with a physical one. Both boundary kinds are recorded in `breaks`.
 priv fn load_script_bytes(
     sources: Vec<ScriptSource>,
 ) -> LoadedScript needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
@@ -279,6 +279,9 @@ priv fn load_script_bytes(
                             out.push_byte('\n')
                         }
                     }
+                } else if more {
+                    breaks.push(SourceBreak { pos: out.len(), kind: .Synthetic })
+                    out.push_byte('\n')
                 }
             },
         }
