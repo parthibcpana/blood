@@ -2833,3 +2833,10 @@ test "Ruby =begin..=end embedded documentation counts as comments across chunks"
         assert count_bytes_chunked(src, rb, 1) is .None
     }
 }
+
+test "kotlin raw triple-quoted string treats trailing backslash literally (#11503)" {
+    let kt = spec_of("Case.kt")
+    assert_split_counts(b"val s = \"\"\"X\\\"\"\"\n// note\n", kt, (2, 1, 1))
+    assert_split_counts(b"val s = \"\"\"X\"\"\"\n// note\n", kt, (2, 1, 1))
+    assert_chunked_counts(b"val s = \"\"\"X\\\"\"\"\n// note\n", kt, (2, 1, 1))
+}
