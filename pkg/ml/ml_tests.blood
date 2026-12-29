@@ -269,3 +269,184 @@ test "LayerNorm, BatchNorm1d, Embedding, dropout, clipping, schedulers, and metr
     let gathered = select_rows(x, [1u64, 0u64])?
     assert approx_eq(gathered.get2(0u64, 0u64)?, 10.0, 1e-12)
 }
+
+test "autograd V2 ops (gelu, sqrt, transpose, matmul_at_b, matmul_a_bt, layer_norm) match finite differences" {
+    let x = Tensor.mat2(2u64, 3u64, [0.4, -0.7, 1.2, 0.9, 0.1, -0.3])?
+    let g = Tensor.vec1([1.1, -0.5, 0.8])
+    let b = Tensor.vec1([0.2, -0.1, 0.3])
+    let target = Tensor.mat2(2u64, 3u64, [0.1, 0.2, 0.3, -0.1, 0.0, 0.4])?
+
+    let tape = Tape.new()
+    let xv = tape.param(x)
+    let gv = tape.param(g)
+    let bv = tape.param(b)
+    let ln_out = tape.layer_norm(xv, gv, bv, 1e-5)?
+    let act_out = tape.gelu(ln_out)?
+    let sq_out = tape.sqrt(tape.add(tape.sq(act_out)?, tape.constant(Tensor.ones([2u64, 3u64])?))?)?
+    let loss = tape.mse_loss(sq_out, tape.constant(target))?
+    let grads = tape.backward(loss)?
+
+    let eps = 1e-6
+    for i in 0..x.data.len() {
+        let xp = x.clone(); xp.data[i] += eps
+        let xm = x.clone(); xm.data[i] -= eps
+        let tp = Tape.new()
+        let lp = tp.mse_loss(tp.sqrt(tp.add(tp.sq(tp.gelu(tp.layer_norm(tp.param(xp), tp.param(g), tp.param(b), 1e-5)?)?)?, tp.constant(Tensor.ones([2u64, 3u64])?))?)?, tp.constant(target))?
+        let tm = Tape.new()
+        let lm = tm.mse_loss(tm.sqrt(tm.add(tm.sq(tm.gelu(tm.layer_norm(tm.param(xm), tm.param(g), tm.param(b), 1e-5)?)?)?, tm.constant(Tensor.ones([2u64, 3u64])?))?)?, tm.constant(target))?
+        assert approx_eq(grads[xv.id].data[i], (tp.item(lp)? - tm.item(lm)?) / (2.0 * eps), 1e-5)
+    }
+    for i in 0..g.data.len() {
+        let gp = g.clone(); gp.data[i] += eps
+        let gm = g.clone(); gm.data[i] -= eps
+        let tp = Tape.new()
+        let lp = tp.mse_loss(tp.sqrt(tp.add(tp.sq(tp.gelu(tp.layer_norm(tp.param(x), tp.param(gp), tp.param(b), 1e-5)?)?)?, tp.constant(Tensor.ones([2u64, 3u64])?))?)?, tp.constant(target))?
+        let tm = Tape.new()
+        let lm = tm.mse_loss(tm.sqrt(tm.add(tm.sq(tm.gelu(tm.layer_norm(tm.param(x), tm.param(gm), tm.param(b), 1e-5)?)?)?, tm.constant(Tensor.ones([2u64, 3u64])?))?)?, tm.constant(target))?
+        assert approx_eq(grads[gv.id].data[i], (tp.item(lp)? - tm.item(lm)?) / (2.0 * eps), 1e-5)
+    }
+
+    let a = Tensor.mat2(2u64, 2u64, [1.0, -0.5, 0.3, 0.8])?
+    let c = Tensor.mat2(2u64, 2u64, [0.4, 0.2, -0.7, 0.6])?
+    let t2 = Tape.new()
+    let av = t2.param(a)
+    let cv = t2.param(c)
+    let loss2 = t2.sum(t2.matmul_at_b(t2.transpose(av)?, t2.matmul_a_bt(av, cv)?)?)?
+    let g2 = t2.backward(loss2)?
+    for i in 0..a.data.len() {
+        let ap = a.clone(); ap.data[i] += eps
+        let am = a.clone(); am.data[i] -= eps
+        let tp = Tape.new()
+        let apv = tp.param(ap)
+        let lp = tp.sum(tp.matmul_at_b(tp.transpose(apv)?, tp.matmul_a_bt(apv, tp.param(c))?)?)?
+        let tm = Tape.new()
+        let amv = tm.param(am)
+        let lm = tm.sum(tm.matmul_at_b(tm.transpose(amv)?, tm.matmul_a_bt(amv, tm.param(c))?)?)?
+        assert approx_eq(g2[av.id].data[i], (tp.item(lp)? - tm.item(lm)?) / (2.0 * eps), 1e-5)
+    }
+}
+
+test "causal MultiHeadAttention masks future tokens and RmsNorm normalizes rows" {
+    let rng = Rng.new(123u64)
+    let rn = RmsNorm.new(4u64, 1e-5)?
+    let x1 = Tensor.mat2(3u64, 4u64, [
+        1.0, 2.0, -1.0, 0.5,
+        0.3, -0.7, 1.2, 0.8,
+        -0.5, 0.2, 0.9, -1.1,
+    ])?
+    let x2 = x1.clone()
+    x2.set2(2u64, 0u64, 99.0)?
+    x2.set2(2u64, 3u64, -77.0)?
+
+    let n1 = rn.forward(x1)?
+    assert approx_eq(n1.dims[0].to_f64(), 3.0, 0.0)
+    let row0_ms = (n1.get2(0u64, 0u64)? * n1.get2(0u64, 0u64)?
+        + n1.get2(0u64, 1u64)? * n1.get2(0u64, 1u64)?
+        + n1.get2(0u64, 2u64)? * n1.get2(0u64, 2u64)?
+        + n1.get2(0u64, 3u64)? * n1.get2(0u64, 3u64)?) / 4.0
+    assert approx_eq(row0_ms, 1.0, 1e-4)
+
+    let mha = MultiHeadAttention.new(4u64, 2u64, mut rng)?
+    let out1 = mha.forward(x1, true)?
+    let out2 = mha.forward(x2, true)?
+    // Under causal masking, modifying token 2 must NOT change outputs for tokens 0 or 1.
+    for j in 0..4u64 {
+        assert approx_eq(out1.get2(0u64, j)?, out2.get2(0u64, j)?, 1e-12)
+        assert approx_eq(out1.get2(1u64, j)?, out2.get2(1u64, j)?, 1e-12)
+    }
+    // Without causal masking, token 2 does affect token 0.
+    let bidir1 = mha.forward(x1, false)?
+    let bidir2 = mha.forward(x2, false)?
+    assert !Tensor.eq_approx(bidir1.slice_rows(0u64, 1u64)?, bidir2.slice_rows(0u64, 1u64)?, 1e-6)
+}
+
+test "conv1d, conv2d, max_pool2d, and avg_pool2d compute exact outputs" {
+    let x1d = Tensor.mat2(1u64, 4u64, [1.0, 2.0, 3.0, 4.0])?
+    let w1d = Tensor.from_vec([1u64, 1u64, 2u64], [1.0, -1.0])?
+    let b1d = Tensor.vec1([0.5])
+    let y1d = conv1d(x1d, w1d, b1d, 1u64, 0u64)?
+    assert y1d.dims[0] == 1u64 && y1d.dims[1] == 3u64
+    assert approx_eq(y1d.get2(0u64, 0u64)?, -0.5, 1e-12)
+    assert approx_eq(y1d.get2(0u64, 2u64)?, -0.5, 1e-12)
+
+    let img = Tensor.from_vec([1u64, 4u64, 4u64], [
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0,
+        13.0, 14.0, 15.0, 16.0,
+    ])?
+    let w2d = Tensor.from_vec([1u64, 1u64, 2u64, 2u64], [1.0, 0.0, 0.0, 1.0])?
+    let c2d = conv2d(img, w2d, Tensor.vec1([0.0]), 1u64, 0u64)?
+    assert c2d.dims[1] == 3u64 && c2d.dims[2] == 3u64
+    assert approx_eq(c2d.get_flat(0u64)?, 7.0, 1e-12)
+
+    let mp = max_pool2d(img, 2u64, 2u64)?
+    assert mp.dims[1] == 2u64 && mp.dims[2] == 2u64
+    assert approx_eq(mp.get_flat(0u64)?, 6.0, 1e-12) && approx_eq(mp.get_flat(3u64)?, 16.0, 1e-12)
+
+    let ap = avg_pool2d(img, 2u64, 2u64)?
+    assert approx_eq(ap.get_flat(0u64)?, 3.5, 1e-12) && approx_eq(ap.get_flat(3u64)?, 13.5, 1e-12)
+}
+
+test "MLWT checkpoint serialization round-trips exactly and rejects corruption" {
+    let w = Tensor.mat2(2u64, 3u64, [1.5, -2.25, 0.0, 3.141592653589793, 1e-12, -1e9])?
+    let b = Tensor.vec1([0.1, -0.2, 0.3])
+    let single = w.to_bytes()
+    let w_rt = Tensor.from_bytes(single.view_of())?
+    assert Tensor.eq_approx(w, w_rt, 0.0)
+
+    let blob = save_tensors([w.clone(), b.clone()])
+    let loaded = load_tensors(blob.view_of())?
+    assert loaded.len() == 2u64
+    assert Tensor.eq_approx(loaded[0], w, 0.0)
+    assert Tensor.eq_approx(loaded[1], b, 0.0)
+
+    let bad = blob.clone()
+    bad[0] = 'X'
+    assert (try load_tensors(bad.view_of())) is .Err(.InvalidParam { .. })
+    assert (try load_tensors(blob.view_of()[0..10])) is .Err(.InvalidParam { .. })
+}
+
+test "data scalers, one_hot, train_val_split, and 3-class AdamW classifier" {
+    let raw = Tensor.mat2(4u64, 2u64, [10.0, 0.0, 20.0, 5.0, 30.0, 10.0, 40.0, 15.0])?
+    let sc = StandardScaler.fit(raw)?
+    let z = sc.transform(raw)?
+    let raw_rt = sc.inverse_transform(z)?
+    assert Tensor.eq_approx(raw, raw_rt, 1e-12)
+
+    let mm = MinMaxScaler.fit(raw)?
+    let m01 = mm.transform(raw)?
+    assert approx_eq(m01.get2(0u64, 0u64)?, 0.0, 1e-12) && approx_eq(m01.get2(3u64, 1u64)?, 1.0, 1e-12)
+    assert Tensor.eq_approx(raw, mm.inverse_transform(m01)?, 1e-12)
+
+    let oh = one_hot([0u64, 2u64, 1u64], 3u64)?
+    assert oh.get2(1u64, 2u64)? == 1.0 && oh.get2(1u64, 0u64)? == 0.0
+
+    let rng = Rng.new(99u64)
+    let (xtr, ytr, xva, yva) = train_val_split(raw, oh.slice_rows(0u64, 3u64)?.concat_rows(one_hot([0u64], 3u64)?)?, 0.25, mut rng)?
+    assert xtr.dims[0] == 3u64 && ytr.dims[0] == 3u64 && xva.dims[0] == 1u64 && yva.dims[0] == 1u64
+
+    // End-to-end 3-class softmax classifier trained with AdamW + cosine annealing LR.
+    let cx = Tensor.mat2(6u64, 2u64, [
+        2.0, 0.0,   1.8, 0.2,
+        -2.0, 0.0,  -1.8, -0.2,
+        0.0, 2.0,   0.2, 1.8,
+    ])?
+    let cy: [u64; 6] = [0u64, 0u64, 1u64, 1u64, 2u64, 2u64]
+    let clf = Linear.new(2u64, 3u64, mut rng)?
+    let opt = Adam.adamw(0.1, 0.01)?
+    for step in 0..120u64 {
+        opt.lr = cosine_annealing_lr(0.15, 0.01, step, 120u64)?
+        let tape = Tape.new()
+        let cxv = tape.constant(cx)
+        let (logits, wv, bv) = clf.forward_tape(mut tape, cxv)?
+        let loss = tape.cross_entropy_logits(logits, cy)?
+        let grads = tape.backward(loss)?
+        opt.next_step()
+        opt.step_param(0u64, mut clf.weight, grads[wv.id])?
+        opt.step_param(1u64, mut clf.bias, grads[bv.id])?
+    }
+    let pred_logits = clf.forward(cx)?
+    let pred_cls = argmax_rows(pred_logits)?
+    assert accuracy(pred_cls.view_of(), cy)? == 1.0
+}

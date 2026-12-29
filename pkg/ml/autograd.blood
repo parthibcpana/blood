@@ -30,7 +30,13 @@ priv enum TapeOp {
     Sigmoid { a: u64 },
     Tanh { a: u64 },
     Silu { a: u64 },
+    Gelu { a: u64 },
+    Sqrt { a: u64 },
+    Transpose { a: u64 },
     Matmul { a: u64, b: u64 },
+    MatmulAtB { a: u64, b: u64 },
+    MatmulABt { a: u64, b: u64 },
+    LayerNorm { x: u64, gamma: u64, beta: u64, eps_bits: u64 },
     AddBiasRows { mat: u64, bias: u64 },
     Sum { a: u64 },
     Mean { a: u64 },
@@ -219,6 +225,78 @@ pub fn Tape.silu(mut t: Tape, a: Var) -> Var fails { Error } {
     let out = silu(t.nodes[a.id].value)
     let rg = t.need_grad1(a)
     t.push(out, .Silu { a: a.id }, rg)
+}
+
+/// Records elementwise tanh-approximation `gelu(a)`.
+pub fn Tape.gelu(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = gelu(t.nodes[a.id].value)
+    let rg = t.need_grad1(a)
+    t.push(out, .Gelu { a: a.id }, rg)
+}
+
+/// Records elementwise `sqrt(a)`.
+pub fn Tape.sqrt(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = sqrt_t(t.nodes[a.id].value)
+    let rg = t.need_grad1(a)
+    t.push(out, .Sqrt { a: a.id }, rg)
+}
+
+/// Records 2-D matrix transpose `a^T`.
+pub fn Tape.transpose(mut t: Tape, a: Var) -> Var fails { Error } {
+    t.check_id(a)?
+    let out = t.nodes[a.id].value.transpose()?
+    let rg = t.need_grad1(a)
+    t.push(out, .Transpose { a: a.id }, rg)
+}
+
+/// Records 2-D matrix multiplication `a^T * b`.
+pub fn Tape.matmul_at_b(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    t.check_id(a)?; t.check_id(b)?
+    let out = matmul_at_b(t.nodes[a.id].value, t.nodes[b.id].value)?
+    let rg = t.need_grad2(a, b)
+    t.push(out, .MatmulAtB { a: a.id, b: b.id }, rg)
+}
+
+/// Records 2-D matrix multiplication `a * b^T`.
+pub fn Tape.matmul_a_bt(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    t.check_id(a)?; t.check_id(b)?
+    let out = matmul_a_bt(t.nodes[a.id].value, t.nodes[b.id].value)?
+    let rg = t.need_grad2(a, b)
+    t.push(out, .MatmulABt { a: a.id, b: b.id }, rg)
+}
+
+/// Records differentiable LayerNorm across the last axis of `x: [batch, features]`.
+pub fn Tape.layer_norm(mut t: Tape, x: Var, gamma: Var, beta: Var, eps: f64) -> Var fails { Error } {
+    t.check_id(x)?; t.check_id(gamma)?; t.check_id(beta)?
+    if eps <= 0.0 || !eps.is_finite() { fail Error.InvalidParam { code: 10u64 } }
+    let (rows, cols) = require_2d(t.nodes[x.id].value)?
+    let g_len = require_1d(t.nodes[gamma.id].value)?
+    let b_len = require_1d(t.nodes[beta.id].value)?
+    if g_len != cols || b_len != cols { fail Error.ShapeMismatch { expected: cols, actual: g_len } }
+    let xv = t.nodes[x.id].value
+    let gv = t.nodes[gamma.id].value
+    let bv = t.nodes[beta.id].value
+    let out: Vec<f64> = Vec.filled(xv.data.len(), 0.0)
+    let inv_c = 1.0 / cols.to_f64()
+    for i in 0..rows {
+        let off = i * cols
+        let s = 0.0
+        for j in 0..cols { s += xv.data[off + j] }
+        let mean = s * inv_c
+        let v = 0.0
+        for j in 0..cols {
+            let d = xv.data[off + j] - mean
+            v += d * d
+        }
+        let inv_std = 1.0 / (v * inv_c + eps).sqrt()
+        for j in 0..cols {
+            out[off + j] = gv.data[j] * ((xv.data[off + j] - mean) * inv_std) + bv.data[j]
+        }
+    }
+    let rg = t.nodes[x.id].requires_grad || t.nodes[gamma.id].requires_grad || t.nodes[beta.id].requires_grad
+    t.push(Tensor { dims: [rows, cols], data: out }, .LayerNorm { x: x.id, gamma: gamma.id, beta: beta.id, eps_bits: eps.to_bits() }, rg)
 }
 
 /// Records 2-D matrix multiplication `a * b`.
@@ -447,6 +525,98 @@ pub fn Tape.backward(t: Tape, loss: Var) -> Vec<Tensor> fails { Error } {
                         let x = va.data[k]
                         let sg = sigmoid_scalar(x)
                         grads[a].data[k] += go.data[k] * sg * (1.0 + x * (1.0 - sg))
+                    }
+                }
+            },
+            .Gelu { a } => {
+                if t.nodes[a].requires_grad {
+                    let va = t.nodes[a].value
+                    let c = 0.7978845608028654
+                    for k in 0..go.data.len() {
+                        let x = va.data[k]
+                        let u = c * (x + 0.044715 * x * x * x)
+                        let th = u.tanh()
+                        let du = c * (1.0 + 0.134145 * x * x)
+                        let dgelu = 0.5 * (1.0 + th) + 0.5 * x * (1.0 - th * th) * du
+                        grads[a].data[k] += go.data[k] * dgelu
+                    }
+                }
+            },
+            .Sqrt { a } => {
+                if t.nodes[a].requires_grad {
+                    let vo = t.nodes[idx].value
+                    for k in 0..go.data.len() {
+                        grads[a].data[k] += go.data[k] * (0.5 / vo.data[k])
+                    }
+                }
+            },
+            .Transpose { a } => {
+                if t.nodes[a].requires_grad {
+                    let dt = go.transpose()?
+                    accum_into(mut grads[a], dt)
+                }
+            },
+            .MatmulAtB { a, b } => {
+                let va = t.nodes[a].value
+                let vb = t.nodes[b].value
+                if t.nodes[a].requires_grad {
+                    let da = matmul_a_bt(vb, go)?
+                    accum_into(mut grads[a], da)
+                }
+                if t.nodes[b].requires_grad {
+                    let db = matmul(va, go)?
+                    accum_into(mut grads[b], db)
+                }
+            },
+            .MatmulABt { a, b } => {
+                let va = t.nodes[a].value
+                let vb = t.nodes[b].value
+                if t.nodes[a].requires_grad {
+                    let da = matmul(go, vb)?
+                    accum_into(mut grads[a], da)
+                }
+                if t.nodes[b].requires_grad {
+                    let db = matmul_at_b(go, va)?
+                    accum_into(mut grads[b], db)
+                }
+            },
+            .LayerNorm { x, gamma, beta, eps_bits } => {
+                let eps = std.f64.from_bits(eps_bits)
+                let xv = t.nodes[x].value
+                let gv = t.nodes[gamma].value
+                let rows = xv.dims[0]
+                let cols = xv.dims[1]
+                let n_f = cols.to_f64()
+                let inv_c = 1.0 / n_f
+                for i in 0..rows {
+                    let off = i * cols
+                    let s = 0.0
+                    for j in 0..cols { s += xv.data[off + j] }
+                    let mean = s * inv_c
+                    let v = 0.0
+                    for j in 0..cols {
+                        let d = xv.data[off + j] - mean
+                        v += d * d
+                    }
+                    let inv_std = 1.0 / (v * inv_c + eps).sqrt()
+                    let sum_dxh = 0.0
+                    let sum_dxh_xh = 0.0
+                    for j in 0..cols {
+                        let x_hat = (xv.data[off + j] - mean) * inv_std
+                        let dy = go.data[off + j]
+                        if t.nodes[gamma].requires_grad { grads[gamma].data[j] += dy * x_hat }
+                        if t.nodes[beta].requires_grad { grads[beta].data[j] += dy }
+                        let dxh = dy * gv.data[j]
+                        sum_dxh += dxh
+                        sum_dxh_xh += dxh * x_hat
+                    }
+                    if t.nodes[x].requires_grad {
+                        let coef = inv_std * inv_c
+                        for j in 0..cols {
+                            let x_hat = (xv.data[off + j] - mean) * inv_std
+                            let dxh = go.data[off + j] * gv.data[j]
+                            grads[x].data[off + j] += coef * (n_f * dxh - sum_dxh - x_hat * sum_dxh_xh)
+                        }
                     }
                 }
             },

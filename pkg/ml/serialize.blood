@@ -1,0 +1,151 @@
+/// Pure-Blood binary weight & checkpoint serialization (`MLWT` format, little-endian).
+///
+/// Works entirely over `Vec<u8>` / `[u8]` with `caps: []` (zero filesystem coupling) so weights
+/// serialize identically on native hosts, WASM, and in-memory test harnesses.
+namespace ml
+
+priv const CKPT_MAGIC_0: u8 = 'M'
+priv const CKPT_MAGIC_1: u8 = 'L'
+priv const CKPT_MAGIC_2: u8 = 'W'
+priv const CKPT_MAGIC_3: u8 = 'T'
+priv const CKPT_VERSION: u32 = 1u32
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+    out.push(((v >> 32u64) & 0xffu64).to_u8())
+    out.push(((v >> 40u64) & 0xffu64).to_u8())
+    out.push(((v >> 48u64) & 0xffu64).to_u8())
+    out.push(((v >> 56u64) & 0xffu64).to_u8())
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> u32 fails { Error } {
+    if pos > data.len() || data.len() - pos < 4u64 {
+        fail Error.IndexOutOfBounds { index: pos, limit: data.len() }
+    }
+    data[pos].to_u32()
+        | (data[pos + 1u64].to_u32() << 8u32)
+        | (data[pos + 2u64].to_u32() << 16u32)
+        | (data[pos + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(data: [u8], pos: u64) -> u64 fails { Error } {
+    if pos > data.len() || data.len() - pos < 8u64 {
+        fail Error.IndexOutOfBounds { index: pos, limit: data.len() }
+    }
+    data[pos].to_u64()
+        | (data[pos + 1u64].to_u64() << 8u64)
+        | (data[pos + 2u64].to_u64() << 16u64)
+        | (data[pos + 3u64].to_u64() << 24u64)
+        | (data[pos + 4u64].to_u64() << 32u64)
+        | (data[pos + 5u64].to_u64() << 40u64)
+        | (data[pos + 6u64].to_u64() << 48u64)
+        | (data[pos + 7u64].to_u64() << 56u64)
+}
+
+priv fn write_tensor_into(t: Tensor, mut out: Vec<u8>) {
+    push_u64_le(mut out, t.dims.len())
+    for d in t.dims {
+        push_u64_le(mut out, d)
+    }
+    push_u64_le(mut out, t.data.len())
+    for v in t.data {
+        push_u64_le(mut out, v.to_bits())
+    }
+}
+
+priv fn read_tensor_at(data: [u8], mut pos: u64) -> Tensor fails { Error } {
+    let rank = read_u64_le(data, pos)?
+    pos += 8u64
+    if rank > 16u64 { fail Error.InvalidParam { code: 40u64 } }
+    let dims: Vec<u64> = Vec.with_capacity(rank)
+    for _ in 0..rank {
+        let d = read_u64_le(data, pos)?
+        pos += 8u64
+        dims.push(d)
+    }
+    let expected = shape_numel(dims.view_of())?
+    let count = read_u64_le(data, pos)?
+    pos += 8u64
+    if count != expected {
+        fail Error.ShapeMismatch { expected, actual: count }
+    }
+    let byte_need = checked_mul(count, 8u64)?
+    if pos > data.len() || data.len() - pos < byte_need {
+        fail Error.IndexOutOfBounds { index: pos, limit: data.len() }
+    }
+    let vals: Vec<f64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let bits = read_u64_le(data, pos)?
+        pos += 8u64
+        vals.push(std.f64.from_bits(bits))
+    }
+    Tensor { dims, data: vals }
+}
+
+/// Serializes a single tensor into a compact little-endian `Vec<u8>`.
+pub fn Tensor.to_bytes(t: Tensor) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(CKPT_MAGIC_0)
+    out.push(CKPT_MAGIC_1)
+    out.push(CKPT_MAGIC_2)
+    out.push(CKPT_MAGIC_3)
+    push_u32_le(mut out, CKPT_VERSION)
+    push_u64_le(mut out, 1u64)
+    write_tensor_into(t, mut out)
+    out
+}
+
+/// Deserializes a single tensor encoded by `Tensor.to_bytes`.
+pub fn Tensor.from_bytes(bytes: [u8]) -> Tensor fails { Error } {
+    let list = load_tensors(bytes)?
+    if list.len() != 1u64 {
+        fail Error.LengthMismatch { expected: 1u64, actual: list.len() }
+    }
+    list[0].clone()
+}
+
+/// Serializes a slice of tensors (such as all model weights) into one versioned `MLWT` blob.
+pub fn save_tensors(tensors: [Tensor]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(CKPT_MAGIC_0)
+    out.push(CKPT_MAGIC_1)
+    out.push(CKPT_MAGIC_2)
+    out.push(CKPT_MAGIC_3)
+    push_u32_le(mut out, CKPT_VERSION)
+    push_u64_le(mut out, tensors.len())
+    for t in tensors {
+        write_tensor_into(t, mut out)
+    }
+    out
+}
+
+/// Deserializes an `MLWT` blob produced by `save_tensors`, rejecting bad magic, version, or
+/// truncated payloads.
+pub fn load_tensors(bytes: [u8]) -> Vec<Tensor> fails { Error } {
+    if bytes.len() < 16u64 { fail Error.InvalidParam { code: 41u64 } }
+    if bytes[0] != CKPT_MAGIC_0 || bytes[1] != CKPT_MAGIC_1
+        || bytes[2] != CKPT_MAGIC_2 || bytes[3] != CKPT_MAGIC_3
+    {
+        fail Error.InvalidParam { code: 42u64 }
+    }
+    let ver = read_u32_le(bytes, 4u64)?
+    if ver != CKPT_VERSION { fail Error.InvalidParam { code: 43u64 } }
+    let count = read_u64_le(bytes, 8u64)?
+    let pos: u64 = 16u64
+    let out: Vec<Tensor> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(read_tensor_at(bytes, mut pos)?)
+    }
+    if pos != bytes.len() { fail Error.InvalidParam { code: 44u64 } }
+    out
+}

@@ -33,10 +33,7 @@ pub fn Tape.activate(mut t: Tape, v: Var, act: Activation) -> Var fails { Error 
         .Tanh => t.tanh(v)?,
         .Sigmoid => t.sigmoid(v)?,
         .Silu => t.silu(v)?,
-        .Gelu => {
-            // Forward-only GELU is standalone; use tanh on the tape when differentiable.
-            t.tanh(v)?
-        },
+        .Gelu => t.gelu(v)?,
     }
 }
 

@@ -1,0 +1,156 @@
+/// Data preprocessing, scalers, one-hot encoding, and deterministic train/validation splitting.
+namespace ml
+
+/// Per-feature zero-mean, unit-variance normalizer (z-score scaling).
+pub struct StandardScaler {
+    pub mean: Vec<f64>,
+    pub std_dev: Vec<f64>,
+    pub features: u64,
+}
+
+/// Fits a `StandardScaler` column-wise on `x: [samples, features]`.
+pub fn StandardScaler.fit(x: Tensor) -> StandardScaler fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if rows == 0u64 || cols == 0u64 { fail Error.EmptyTensor }
+    let mean: Vec<f64> = Vec.filled(cols, 0.0)
+    let std_dev: Vec<f64> = Vec.filled(cols, 1.0)
+    let inv_r = 1.0 / rows.to_f64()
+    for j in 0..cols {
+        let s = 0.0
+        for i in 0..rows { s += x.data[i * cols + j] }
+        let m = s * inv_r
+        mean[j] = m
+        let v = 0.0
+        for i in 0..rows {
+            let d = x.data[i * cols + j] - m
+            v += d * d
+        }
+        let sd = (v * inv_r).sqrt()
+        std_dev[j] = if sd == 0.0 { 1.0 } else { sd }
+    }
+    StandardScaler { mean, std_dev, features: cols }
+}
+
+/// Applies `(x - mean) / std_dev` per column.
+pub fn StandardScaler.transform(sc: StandardScaler, x: Tensor) -> Tensor fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if cols != sc.features { fail Error.ShapeMismatch { expected: sc.features, actual: cols } }
+    let out: Vec<f64> = Vec.filled(x.data.len(), 0.0)
+    for i in 0..rows {
+        let off = i * cols
+        for j in 0..cols {
+            out[off + j] = (x.data[off + j] - sc.mean[j]) / sc.std_dev[j]
+        }
+    }
+    Tensor { dims: [rows, cols], data: out }
+}
+
+/// Reverts standardization via `x * std_dev + mean`.
+pub fn StandardScaler.inverse_transform(sc: StandardScaler, x: Tensor) -> Tensor fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if cols != sc.features { fail Error.ShapeMismatch { expected: sc.features, actual: cols } }
+    let out: Vec<f64> = Vec.filled(x.data.len(), 0.0)
+    for i in 0..rows {
+        let off = i * cols
+        for j in 0..cols {
+            out[off + j] = x.data[off + j] * sc.std_dev[j] + sc.mean[j]
+        }
+    }
+    Tensor { dims: [rows, cols], data: out }
+}
+
+/// Per-feature min-max scaler mapping values into `[0.0, 1.0]`.
+pub struct MinMaxScaler {
+    pub min_val: Vec<f64>,
+    pub scale: Vec<f64>,
+    pub features: u64,
+}
+
+/// Fits a `MinMaxScaler` column-wise on `x: [samples, features]`.
+pub fn MinMaxScaler.fit(x: Tensor) -> MinMaxScaler fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if rows == 0u64 || cols == 0u64 { fail Error.EmptyTensor }
+    let min_val: Vec<f64> = Vec.filled(cols, 0.0)
+    let scale_v: Vec<f64> = Vec.filled(cols, 1.0)
+    for j in 0..cols {
+        let mn = x.data[j]
+        let mx = x.data[j]
+        for i in 1..rows {
+            let v = x.data[i * cols + j]
+            if v < mn { mn = v }
+            if v > mx { mx = v }
+        }
+        min_val[j] = mn
+        let span = mx - mn
+        scale_v[j] = if span == 0.0 { 1.0 } else { 1.0 / span }
+    }
+    MinMaxScaler { min_val, scale: scale_v, features: cols }
+}
+
+/// Transforms `x` into `[0.0, 1.0]` per feature.
+pub fn MinMaxScaler.transform(sc: MinMaxScaler, x: Tensor) -> Tensor fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if cols != sc.features { fail Error.ShapeMismatch { expected: sc.features, actual: cols } }
+    let out: Vec<f64> = Vec.filled(x.data.len(), 0.0)
+    for i in 0..rows {
+        let off = i * cols
+        for j in 0..cols {
+            out[off + j] = (x.data[off + j] - sc.min_val[j]) * sc.scale[j]
+        }
+    }
+    Tensor { dims: [rows, cols], data: out }
+}
+
+/// Reverts min-max scaling back to the original feature range.
+pub fn MinMaxScaler.inverse_transform(sc: MinMaxScaler, x: Tensor) -> Tensor fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if cols != sc.features { fail Error.ShapeMismatch { expected: sc.features, actual: cols } }
+    let out: Vec<f64> = Vec.filled(x.data.len(), 0.0)
+    for i in 0..rows {
+        let off = i * cols
+        for j in 0..cols {
+            out[off + j] = x.data[off + j] / sc.scale[j] + sc.min_val[j]
+        }
+    }
+    Tensor { dims: [rows, cols], data: out }
+}
+
+/// Encodes class labels `labels` as a `[labels.len(), num_classes]` one-hot matrix.
+pub fn one_hot(labels: [u64], num_classes: u64) -> Tensor fails { Error } {
+    if num_classes == 0u64 { fail Error.EmptyTensor }
+    let total = checked_mul(labels.len(), num_classes)?
+    let data: Vec<f64> = Vec.filled(total, 0.0)
+    for i in 0..labels.len() {
+        let cls = labels[i]
+        if cls >= num_classes { fail Error.IndexOutOfBounds { index: cls, limit: num_classes } }
+        data[i * num_classes + cls] = 1.0
+    }
+    Tensor { dims: [labels.len(), num_classes], data }
+}
+
+/// Deterministically splits `(x, y)` into `(x_train, y_train, x_val, y_val)` using `val_ratio`
+/// in `(0.0, 1.0)`.
+pub fn train_val_split(
+    x: Tensor, y: Tensor, val_ratio: f64, mut rng: Rng,
+) -> (Tensor, Tensor, Tensor, Tensor) fails { Error } {
+    if val_ratio <= 0.0 || val_ratio >= 1.0 { fail Error.InvalidParam { code: 50u64 } }
+    let (rows, _) = require_2d(x)?
+    let (y_rows, _) = require_2d(y)?
+    if rows != y_rows { fail Error.ShapeMismatch { expected: rows, actual: y_rows } }
+    if rows < 2u64 { fail Error.InvalidParam { code: 51u64 } }
+    let val_count = (rows.to_f64() * val_ratio).to_u64()
+    if val_count == 0u64 { val_count = 1u64 }
+    if val_count >= rows { val_count = rows - 1u64 }
+    let train_count = rows - val_count
+    let perm = shuffled_indices(rows, mut rng)
+    let tr_idx: Vec<u64> = Vec.with_capacity(train_count)
+    let va_idx: Vec<u64> = Vec.with_capacity(val_count)
+    for i in 0..train_count { tr_idx.push(perm[i]) }
+    for i in train_count..rows { va_idx.push(perm[i]) }
+    (
+        select_rows(x, tr_idx.view_of())?,
+        select_rows(y, tr_idx.view_of())?,
+        select_rows(x, va_idx.view_of())?,
+        select_rows(y, va_idx.view_of())?,
+    )
+}

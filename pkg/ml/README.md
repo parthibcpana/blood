@@ -21,8 +21,10 @@ pub fn xor_demo() -> f64 fails { ml.Error } {
     let last_loss = 0.0
     for _ in 0..400 {
         let tape = ml.Tape.new()
-        let (h_lin, w1, b1) = l1.forward_tape(mut tape, tape.constant(x))?
-        let (logits, w2, b2) = l2.forward_tape(mut tape, tape.tanh(h_lin)?)?
+        let xv = tape.constant(x)
+        let (h_lin, w1, b1) = l1.forward_tape(mut tape, xv)?
+        let hv = tape.tanh(h_lin)?
+        let (logits, w2, b2) = l2.forward_tape(mut tape, hv)?
         let loss = tape.bce_with_logits_loss(logits, tape.constant(y))?
         last_loss = tape.item(loss)?
         let grads = tape.backward(loss)?
@@ -46,5 +48,8 @@ pub fn xor_demo() -> f64 fails { ml.Error } {
 | `linalg.blood` | `dot`, `matvec`, `outer`, cache-friendly `i-k-j` `matmul`, `matmul_at_b`, `matmul_a_bt`, `batch_matmul`, `trace`, `cosine_similarity` |
 | `autograd.blood` | Dynamic Wengert `Tape`, `Var`, `backward()` across all recorded ops including `mse_loss`, `bce_with_logits_loss`, and `cross_entropy_logits` |
 | `nn.blood` | `Activation`, `Linear`, `Embedding`, `LayerNorm`, `BatchNorm1d`, `dropout`, standalone losses (`mse_loss`, `mae_loss`, `huber_loss`, `bce_with_logits_loss`, `cross_entropy_loss`) |
+| `vision_attn.blood` | `RmsNorm`, causal `MultiHeadAttention`, `conv1d`, `conv2d`, `max_pool2d`, `avg_pool2d` |
+| `serialize.blood` | Versioned little-endian `MLWT` binary codec (`Tensor.to_bytes`/`from_bytes`, `save_tensors`, `load_tensors`) |
+| `data.blood` | `StandardScaler`, `MinMaxScaler`, `one_hot`, `train_val_split` |
 | `optim.blood` | `Sgd` (momentum + L2 weight decay), `Adam`, `AdamW` (decoupled weight decay), `RmsProp`, `clip_grad_norm`, `step_lr`, `cosine_annealing_lr` |
 | `metrics.blood` | `accuracy`, `binary_accuracy`, `precision_recall_f1`, `confusion_matrix`, `rmse`, `r2_score`, `shuffled_indices`, `select_rows` |

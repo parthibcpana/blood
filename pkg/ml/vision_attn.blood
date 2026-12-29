@@ -1,0 +1,285 @@
+/// Modern deep-learning architecture blocks: `RmsNorm`, causal `MultiHeadAttention`,
+/// `Conv1d`, `Conv2d`, `MaxPool2d`, and `AvgPool2d`.
+namespace ml
+
+/// Root Mean Square Layer Normalization (used in Llama, Gemma, Qwen, and modern Transformers).
+pub struct RmsNorm {
+    pub weight: Tensor,
+    pub dim: u64,
+    pub eps: f64,
+}
+
+/// Creates an `RmsNorm` layer with unit scale weights.
+pub fn RmsNorm.new(dim: u64, eps: f64) -> RmsNorm fails { Error } {
+    if dim == 0u64 { fail Error.EmptyTensor }
+    if eps <= 0.0 || !eps.is_finite() { fail Error.InvalidParam { code: 30u64 } }
+    RmsNorm { weight: Tensor.ones([dim])?, dim, eps }
+}
+
+/// Normalizes each row of `x: [seq, dim]` by its RMS value and scales by `weight`.
+pub fn RmsNorm.forward(rn: RmsNorm, x: Tensor) -> Tensor fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if cols != rn.dim { fail Error.ShapeMismatch { expected: rn.dim, actual: cols } }
+    let out: Vec<f64> = Vec.filled(x.data.len(), 0.0)
+    let inv_c = 1.0 / cols.to_f64()
+    for i in 0..rows {
+        let off = i * cols
+        let sq_sum = 0.0
+        for j in 0..cols {
+            let v = x.data[off + j]
+            sq_sum += v * v
+        }
+        let inv_rms = 1.0 / (sq_sum * inv_c + rn.eps).sqrt()
+        for j in 0..cols {
+            out[off + j] = x.data[off + j] * inv_rms * rn.weight.data[j]
+        }
+    }
+    Tensor { dims: [rows, cols], data: out }
+}
+
+/// Scaled dot-product Multi-Head Self-Attention (with optional causal mask for autoregressive models).
+pub struct MultiHeadAttention {
+    pub w_q: Linear,
+    pub w_k: Linear,
+    pub w_v: Linear,
+    pub w_o: Linear,
+    pub d_model: u64,
+    pub n_heads: u64,
+    pub head_dim: u64,
+}
+
+/// Creates a `MultiHeadAttention` layer requiring `d_model % n_heads == 0`.
+pub fn MultiHeadAttention.new(d_model: u64, n_heads: u64, mut rng: Rng) -> MultiHeadAttention fails { Error } {
+    if d_model == 0u64 || n_heads == 0u64 { fail Error.EmptyTensor }
+    if d_model % n_heads != 0u64 { fail Error.InvalidParam { code: 31u64 } }
+    let head_dim = d_model / n_heads
+    let w_q = Linear.new(d_model, d_model, mut rng)?
+    let w_k = Linear.new(d_model, d_model, mut rng)?
+    let w_v = Linear.new(d_model, d_model, mut rng)?
+    let w_o = Linear.new(d_model, d_model, mut rng)?
+    MultiHeadAttention { w_q, w_k, w_v, w_o, d_model, n_heads, head_dim }
+}
+
+/// Runs Multi-Head Self-Attention over `x: [seq_len, d_model]`.
+/// When `causal` is true, position `i` can only attend to positions `j <= i`.
+pub fn MultiHeadAttention.forward(
+    attn: MultiHeadAttention, x: Tensor, causal: bool,
+) -> Tensor fails { Error } {
+    let (seq_len, dm) = require_2d(x)?
+    if seq_len == 0u64 { fail Error.EmptyTensor }
+    if dm != attn.d_model { fail Error.ShapeMismatch { expected: attn.d_model, actual: dm } }
+    let q = attn.w_q.forward(x)?
+    let k = attn.w_k.forward(x)?
+    let v = attn.w_v.forward(x)?
+    let hd = attn.head_dim
+    let scale_f = 1.0 / hd.to_f64().sqrt()
+    let ctx: Vec<f64> = Vec.filled(seq_len * dm, 0.0)
+    let scores: Vec<f64> = Vec.filled(seq_len, 0.0)
+
+    for h in 0..attn.n_heads {
+        let h_off = h * hd
+        for i in 0..seq_len {
+            let max_j = if causal { i + 1u64 } else { seq_len }
+            let qi_off = i * dm + h_off
+            let mx = -1e300
+            for j in 0..max_j {
+                let kj_off = j * dm + h_off
+                let dot_val = 0.0
+                for d in 0..hd {
+                    dot_val = std.f64.fma(q.data[qi_off + d], k.data[kj_off + d], dot_val)
+                }
+                let s = dot_val * scale_f
+                scores[j] = s
+                if s > mx { mx = s }
+            }
+            let sum_e = 0.0
+            for j in 0..max_j {
+                let e = (scores[j] - mx).exp()
+                scores[j] = e
+                sum_e += e
+            }
+            let inv_s = 1.0 / sum_e
+            for d in 0..hd {
+                let acc = 0.0
+                for j in 0..max_j {
+                    acc = std.f64.fma(scores[j] * inv_s, v.data[j * dm + h_off + d], acc)
+                }
+                ctx[qi_off + d] = acc
+            }
+        }
+    }
+    let ctx_t = Tensor { dims: [seq_len, dm], data: ctx }
+    attn.w_o.forward(ctx_t)?
+}
+
+/// 1-D convolution over `[in_channels, length]` with weight `[out_channels, in_channels, kernel]`.
+pub fn conv1d(
+    x: Tensor, weight: Tensor, bias: Tensor, stride: u64, padding: u64,
+) -> Tensor fails { Error } {
+    if stride == 0u64 { fail Error.InvalidParam { code: 32u64 } }
+    if x.dims.len() != 2u64 { fail Error.RankMismatch { expected: 2u64, actual: x.dims.len() } }
+    if weight.dims.len() != 3u64 { fail Error.RankMismatch { expected: 3u64, actual: weight.dims.len() } }
+    let in_c = x.dims[0]
+    let length = x.dims[1]
+    let out_c = weight.dims[0]
+    let w_ic = weight.dims[1]
+    let k = weight.dims[2]
+    if in_c != w_ic { fail Error.ShapeMismatch { expected: in_c, actual: w_ic } }
+    let b_len = require_1d(bias)?
+    if b_len != out_c { fail Error.ShapeMismatch { expected: out_c, actual: b_len } }
+    let padded = length + 2u64 * padding
+    if k == 0u64 || padded < k { fail Error.InvalidParam { code: 33u64 } }
+    let out_len = (padded - k) / stride + 1u64
+    let total = checked_mul(out_c, out_len)?
+    let out: Vec<f64> = Vec.filled(total, 0.0)
+    for oc in 0..out_c {
+        let bv = bias.data[oc]
+        for ol in 0..out_len {
+            let acc = bv
+            let base_i = ol * stride
+            for ic in 0..in_c {
+                let x_off = ic * length
+                let w_off = (oc * in_c + ic) * k
+                for ki in 0..k {
+                    let pos = base_i + ki
+                    if pos >= padding && pos - padding < length {
+                        acc = std.f64.fma(x.data[x_off + (pos - padding)], weight.data[w_off + ki], acc)
+                    }
+                }
+            }
+            out[oc * out_len + ol] = acc
+        }
+    }
+    Tensor { dims: [out_c, out_len], data: out }
+}
+
+/// 2-D convolution over CHW input `[in_c, h, w]` with weight `[out_c, in_c, kh, kw]`.
+pub fn conv2d(
+    x: Tensor, weight: Tensor, bias: Tensor, stride: u64, padding: u64,
+) -> Tensor fails { Error } {
+    if stride == 0u64 { fail Error.InvalidParam { code: 34u64 } }
+    if x.dims.len() != 3u64 { fail Error.RankMismatch { expected: 3u64, actual: x.dims.len() } }
+    if weight.dims.len() != 4u64 { fail Error.RankMismatch { expected: 4u64, actual: weight.dims.len() } }
+    let in_c = x.dims[0]
+    let h = x.dims[1]
+    let w = x.dims[2]
+    let out_c = weight.dims[0]
+    let w_ic = weight.dims[1]
+    let kh = weight.dims[2]
+    let kw = weight.dims[3]
+    if in_c != w_ic { fail Error.ShapeMismatch { expected: in_c, actual: w_ic } }
+    let b_len = require_1d(bias)?
+    if b_len != out_c { fail Error.ShapeMismatch { expected: out_c, actual: b_len } }
+    let ph = h + 2u64 * padding
+    let pw = w + 2u64 * padding
+    if kh == 0u64 || kw == 0u64 || ph < kh || pw < kw { fail Error.InvalidParam { code: 35u64 } }
+    let out_h = (ph - kh) / stride + 1u64
+    let out_w = (pw - kw) / stride + 1u64
+    let total = checked_mul(out_c, checked_mul(out_h, out_w)?)?
+    let out: Vec<f64> = Vec.filled(total, 0.0)
+    let x_plane = h * w
+    let w_plane = kh * kw
+    let out_plane = out_h * out_w
+
+    for oc in 0..out_c {
+        let bv = bias.data[oc]
+        for oy in 0..out_h {
+            let base_y = oy * stride
+            for ox in 0..out_w {
+                let base_x = ox * stride
+                let acc = bv
+                for ic in 0..in_c {
+                    let x_base = ic * x_plane
+                    let w_base = (oc * in_c + ic) * w_plane
+                    for ky in 0..kh {
+                        let py = base_y + ky
+                        if py < padding || py - padding >= h { continue }
+                        let iy = py - padding
+                        for kx in 0..kw {
+                            let px = base_x + kx
+                            if px < padding || px - padding >= w { continue }
+                            let ix = px - padding
+                            acc = std.f64.fma(
+                                x.data[x_base + iy * w + ix],
+                                weight.data[w_base + ky * kw + kx],
+                                acc,
+                            )
+                        }
+                    }
+                }
+                out[oc * out_plane + oy * out_w + ox] = acc
+            }
+        }
+    }
+    Tensor { dims: [out_c, out_h, out_w], data: out }
+}
+
+/// 2-D max pooling over CHW input `[c, h, w]`.
+pub fn max_pool2d(x: Tensor, kernel: u64, stride: u64) -> Tensor fails { Error } {
+    if kernel == 0u64 || stride == 0u64 { fail Error.InvalidParam { code: 36u64 } }
+    if x.dims.len() != 3u64 { fail Error.RankMismatch { expected: 3u64, actual: x.dims.len() } }
+    let c = x.dims[0]
+    let h = x.dims[1]
+    let w = x.dims[2]
+    if h < kernel || w < kernel { fail Error.InvalidParam { code: 37u64 } }
+    let out_h = (h - kernel) / stride + 1u64
+    let out_w = (w - kernel) / stride + 1u64
+    let total = checked_mul(c, checked_mul(out_h, out_w)?)?
+    let out: Vec<f64> = Vec.filled(total, 0.0)
+    let in_plane = h * w
+    let out_plane = out_h * out_w
+    for ch in 0..c {
+        let ib = ch * in_plane
+        let ob = ch * out_plane
+        for oy in 0..out_h {
+            for ox in 0..out_w {
+                let by = oy * stride
+                let bx = ox * stride
+                let mx = x.data[ib + by * w + bx]
+                for ky in 0..kernel {
+                    for kx in 0..kernel {
+                        let v = x.data[ib + (by + ky) * w + (bx + kx)]
+                        if v > mx { mx = v }
+                    }
+                }
+                out[ob + oy * out_w + ox] = mx
+            }
+        }
+    }
+    Tensor { dims: [c, out_h, out_w], data: out }
+}
+
+/// 2-D average pooling over CHW input `[c, h, w]`.
+pub fn avg_pool2d(x: Tensor, kernel: u64, stride: u64) -> Tensor fails { Error } {
+    if kernel == 0u64 || stride == 0u64 { fail Error.InvalidParam { code: 38u64 } }
+    if x.dims.len() != 3u64 { fail Error.RankMismatch { expected: 3u64, actual: x.dims.len() } }
+    let c = x.dims[0]
+    let h = x.dims[1]
+    let w = x.dims[2]
+    if h < kernel || w < kernel { fail Error.InvalidParam { code: 39u64 } }
+    let out_h = (h - kernel) / stride + 1u64
+    let out_w = (w - kernel) / stride + 1u64
+    let total = checked_mul(c, checked_mul(out_h, out_w)?)?
+    let out: Vec<f64> = Vec.filled(total, 0.0)
+    let in_plane = h * w
+    let out_plane = out_h * out_w
+    let inv_area = 1.0 / (kernel * kernel).to_f64()
+    for ch in 0..c {
+        let ib = ch * in_plane
+        let ob = ch * out_plane
+        for oy in 0..out_h {
+            for ox in 0..out_w {
+                let by = oy * stride
+                let bx = ox * stride
+                let s = 0.0
+                for ky in 0..kernel {
+                    for kx in 0..kernel {
+                        s += x.data[ib + (by + ky) * w + (bx + kx)]
+                    }
+                }
+                out[ob + oy * out_w + ox] = s * inv_area
+            }
+        }
+    }
+    Tensor { dims: [c, out_h, out_w], data: out }
+}
