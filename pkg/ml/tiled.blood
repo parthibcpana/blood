@@ -1,0 +1,41 @@
+/// Cache-blocked tiled matrix multiplication for large matrices (zero external deps, `caps: []`).
+namespace ml
+
+/// Cache-blocked `C = A * B` using `tile_size x tile_size` blocks (defaults to 32 when `tile_size == 0`).
+pub fn matmul_tiled(a: Tensor, b: Tensor, tile_size: u64) -> Tensor fails { Error } {
+    let (m, k1) = require_2d(a)?
+    let (k2, n) = require_2d(b)?
+    if k1 != k2 { fail Error.ShapeMismatch { expected: k1, actual: k2 } }
+    let bs = if tile_size == 0u64 { 32u64 } else { tile_size }
+    let total = checked_mul(m, n)?
+    let c: Vec<f64> = Vec.filled(total, 0.0)
+
+    let i0: u64 = 0u64
+    while i0 < m {
+        let i_end = if i0 + bs < m { i0 + bs } else { m }
+        let p0: u64 = 0u64
+        while p0 < k1 {
+            let p_end = if p0 + bs < k1 { p0 + bs } else { k1 }
+            let j0: u64 = 0u64
+            while j0 < n {
+                let j_end = if j0 + bs < n { j0 + bs } else { n }
+                for i in i0..i_end {
+                    let a_row = i * k1
+                    let c_row = i * n
+                    for p in p0..p_end {
+                        let av = a.data[a_row + p]
+                        if av == 0.0 { continue }
+                        let b_row = p * n
+                        for j in j0..j_end {
+                            c[c_row + j] = std.f64.fma(av, b.data[b_row + j], c[c_row + j])
+                        }
+                    }
+                }
+                j0 += bs
+            }
+            p0 += bs
+        }
+        i0 += bs
+    }
+    Tensor { dims: [m, n], data: c }
+}

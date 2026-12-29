@@ -55,6 +55,12 @@ pub fn xor_demo() -> f64 fails { ml.Error } {
 | `losses_extra.blood` | `kl_div_loss`, `cosine_embedding_loss`, `hinge_loss`, `triplet_margin_loss`, `focal_loss_with_logits`, `label_smoothing_cross_entropy`, `l1_penalty`, `l2_penalty` |
 | `init_optim_extra.blood` | `lecun_normal`, `orthogonal_init`, `Adagrad`, `Lion`, `exponential_lr`, `linear_warmup_lr`, `warmup_cosine_lr`, `one_cycle_lr` |
 | `serialize.blood` | Versioned little-endian `MLWT` binary codec (`Tensor.to_bytes`/`from_bytes`, `save_tensors`, `load_tensors`) |
+| `decomp.blood` | `cholesky`, `solve_linear`, `det`, `inv`, `qr_decomp`, `eigh_jacobi`, `pca_fit_transform` |
+| `classical.blood` | `RidgeRegression`, `LogisticRegression`, `KnnClassifier`, `GaussianNb`, `kmeans_fit` |
+| `sampling.blood` | `top_k_filter`, `top_p_filter`, `apply_repetition_penalty`, `sample_top_k_top_p`, `KvCache` |
+| `tokenizer.blood` | `byte_encode`/`byte_decode`, `WordTokenizer`, `BpeTokenizer` (`train`/`encode`/`decode`) |
+| `fft_signal.blood` | `hann_window`, `hamming_window`, `fft_radix2`, `ifft_radix2`, `magnitude_spectrum`, `stft_magnitude` |
+| `tiled.blood` | Cache-blocked `matmul_tiled` |
 | `data.blood` | `StandardScaler`, `MinMaxScaler`, `one_hot`, `train_val_split` |
 | `optim.blood` | `Sgd` (momentum + L2 weight decay), `Adam`, `AdamW` (decoupled weight decay), `RmsProp`, `clip_grad_norm`, `step_lr`, `cosine_annealing_lr` |
 | `metrics.blood` | `accuracy`, `binary_accuracy`, `precision_recall_f1`, `confusion_matrix`, `rmse`, `r2_score`, `shuffled_indices`, `select_rows` |

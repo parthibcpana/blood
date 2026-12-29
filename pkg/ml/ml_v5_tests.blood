@@ -1,0 +1,91 @@
+namespace ml
+
+priv fn v5_approx(a: f64, b: f64, tol: f64) -> bool {
+    let d = (a - b).abs()
+    !d.is_nan() && d <= tol
+}
+
+test "top_k_filter, top_p_filter, repetition penalty, top_k_top_p, and KvCache" {
+    let logits = Tensor.vec1([1.0, 5.0, 2.0, 4.0, 0.5])
+    let tk = top_k_filter(logits, 2u64)?
+    assert tk.data[1] == 5.0 && tk.data[3] == 4.0
+    assert tk.data[0] < -1e20 && tk.data[2] < -1e20 && tk.data[4] < -1e20
+
+    let tp = top_p_filter(logits, 0.7)?
+    assert tp.data[1] == 5.0
+    assert tp.data[4] < -1e20
+
+    let rep = apply_repetition_penalty(logits, [1u64, 4u64], 2.0)?
+    assert v5_approx(rep.data[1], 2.5, 1e-12) && v5_approx(rep.data[4], 0.25, 1e-12)
+
+    let rng = Rng.new(314u64)
+    let tok = sample_top_k_top_p(logits, 0.8, 2u64, 0.9, mut rng)?
+    assert tok == 1u64 || tok == 3u64
+
+    let cache = KvCache.new(4u64)?
+    let k1 = Tensor.mat2(2u64, 4u64, [1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0])?
+    let v1 = Tensor.mat2(2u64, 4u64, [2.0, 0.0, 0.0, 2.0, 0.0, 3.0, 3.0, 0.0])?
+    cache.append(k1, v1)?
+    assert cache.seq_len == 2u64
+    let ctx = cache.attend_one(Tensor.vec1([1.0, 0.0, 1.0, 0.0]), 2u64)?
+    assert ctx.dims[0] == 4u64 && ctx.data[0] > 1.0
+    cache.clear()
+    assert cache.seq_len == 0u64
+}
+
+test "byte, word, and BPE tokenizers round-trip cleanly" {
+    let text = "blood is fast and blood is safe"
+    let b_ids = byte_encode(text)
+    assert byte_decode(b_ids.view_of())? == text
+
+    let wt = WordTokenizer.fit(text)
+    assert wt.vocab_size() >= 8u64
+    let w_ids = wt.encode("blood is unknown", true)
+    assert w_ids[0] == wt.bos_id && w_ids[w_ids.len() - 1u64] == wt.eos_id
+    assert w_ids[3] == wt.unk_id
+    assert wt.decode(w_ids.view_of())? == "blood is <unk>"
+
+    let bpe = BpeTokenizer.train("ababab ababab ababab", 4u64)
+    assert bpe.merges.len() > 0u64
+    let enc = bpe.encode("ababab")
+    assert enc.len() < 6u64
+    assert bpe.decode(enc.view_of())? == "ababab"
+}
+
+test "radix-2 FFT/IFFT round-trip, windows, and STFT spectrogram" {
+    let re_in: Vec<f64> = [1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0]
+    let im_in: Vec<f64> = Vec.filled(8u64, 0.0)
+    let (fr, fi) = fft_radix2(re_in.view_of(), im_in.view_of())?
+    let mag = magnitude_spectrum(fr.view_of(), fi.view_of())?
+    // Pure cosine at Nyquist/2 bin 2 should have peak magnitude 4.0 at bins 2 and 6.
+    assert v5_approx(mag[2], 4.0, 1e-10) && v5_approx(mag[6], 4.0, 1e-10)
+    assert v5_approx(mag[0], 0.0, 1e-10)
+
+    let (rr, ri) = ifft_radix2(fr.view_of(), fi.view_of())?
+    for i in 0..8u64 {
+        assert v5_approx(rr[i], re_in[i], 1e-10)
+        assert v5_approx(ri[i], 0.0, 1e-10)
+    }
+
+    let hw = hann_window(4u64)
+    assert hw.len() == 4u64 && v5_approx(hw[0], 0.0, 1e-12) && v5_approx(hw[2], 1.0, 1e-12)
+    let hmw = hamming_window(4u64)
+    assert hmw.len() == 4u64 && v5_approx(hmw[0], 0.08, 1e-12)
+
+    let sig: Vec<f64> = [1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0]
+    let spec = stft_magnitude(sig.view_of(), 8u64, 4u64)?
+    assert spec.dims[0] == 2u64 && spec.dims[1] == 5u64
+}
+
+test "matmul_tiled matches standard matmul across tile sizes" {
+    let rng = Rng.new(888u64)
+    let a = Tensor.randn([17u64, 13u64], 1.0, mut rng)?
+    let b = Tensor.randn([13u64, 19u64], 1.0, mut rng)?
+    let ref_c = matmul(a, b)?
+    let t4 = matmul_tiled(a, b, 4u64)?
+    let t8 = matmul_tiled(a, b, 8u64)?
+    let t0 = matmul_tiled(a, b, 0u64)?
+    assert Tensor.eq_approx(ref_c, t4, 1e-10)
+    assert Tensor.eq_approx(ref_c, t8, 1e-10)
+    assert Tensor.eq_approx(ref_c, t0, 1e-10)
+}

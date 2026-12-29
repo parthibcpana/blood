@@ -1,0 +1,302 @@
+/// Classic machine learning models (scikit-learn parity): Ridge/OLS `LinearRegression`,
+/// `LogisticRegression`, `KnnClassifier`, `GaussianNb`, and `KMeans`.
+namespace ml
+
+/// Closed-form Ordinary Least Squares / Ridge Regression (`(X^T X + alpha I) w = X^T y`).
+pub struct RidgeRegression {
+    pub weights: Tensor,
+    pub intercept: f64,
+    pub alpha: f64,
+}
+
+/// Fits a `RidgeRegression` model on `x: [samples, features]` and `y: [samples]`.
+pub fn RidgeRegression.fit(x: Tensor, y: Tensor, alpha: f64) -> RidgeRegression fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    let yn = require_1d(y)?
+    if rows == 0u64 || cols == 0u64 { fail Error.EmptyTensor }
+    if yn != rows { fail Error.ShapeMismatch { expected: rows, actual: yn } }
+    if alpha < 0.0 { fail Error.InvalidParam { code: 100u64 } }
+
+    let x_mean = mean_axis(x, 0u64)?
+    let y_mean = mean_all(y)?
+    let xc_data: Vec<f64> = Vec.filled(x.data.len(), 0.0)
+    for i in 0..rows {
+        for j in 0..cols { xc_data[i * cols + j] = x.data[i * cols + j] - x_mean.data[j] }
+    }
+    let yc_data: Vec<f64> = Vec.with_capacity(rows)
+    for v in y.data { yc_data.push(v - y_mean) }
+    let xc = Tensor { dims: [rows, cols], data: xc_data }
+    let yc = Tensor { dims: [rows], data: yc_data }
+
+    let xtx = matmul_at_b(xc, xc)?
+    for j in 0..cols { xtx.data[j * cols + j] += alpha }
+    let xty = matvec(xc.transpose()?, yc)?
+    let w = solve_linear(xtx, xty)?
+    let intercept = y_mean - dot(w, x_mean)?
+    RidgeRegression { weights: w, intercept, alpha }
+}
+
+/// Predicts scalar targets `[samples]` for `x: [samples, features]`.
+pub fn RidgeRegression.predict(model: RidgeRegression, x: Tensor) -> Tensor fails { Error } {
+    let raw = matvec(x, model.weights)?
+    add_scalar(raw, model.intercept)
+}
+
+/// Binary Logistic Regression trained with gradient descent and L2 penalty.
+pub struct LogisticRegression {
+    pub weights: Tensor,
+    pub bias: f64,
+}
+
+/// Fits a binary `LogisticRegression` model (`y` entries in `{0.0, 1.0}`).
+pub fn LogisticRegression.fit(
+    x: Tensor, y: Tensor, lr: f64, l2: f64, steps: u64,
+) -> LogisticRegression fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    let yn = require_1d(y)?
+    if rows == 0u64 || cols == 0u64 { fail Error.EmptyTensor }
+    if yn != rows { fail Error.ShapeMismatch { expected: rows, actual: yn } }
+    let w = Tensor.zeros([cols])?
+    let b = 0.0
+    let inv_r = 1.0 / rows.to_f64()
+    for _ in 0..steps {
+        let gw: Vec<f64> = Vec.filled(cols, 0.0)
+        let gb = 0.0
+        for i in 0..rows {
+            let off = i * cols
+            let z = b
+            for j in 0..cols { z += x.data[off + j] * w.data[j] }
+            let err = sigmoid_scalar(z) - y.data[i]
+            gb += err
+            for j in 0..cols { gw[j] += err * x.data[off + j] }
+        }
+        b -= lr * gb * inv_r
+        for j in 0..cols {
+            w.data[j] -= lr * (gw[j] * inv_r + l2 * w.data[j])
+        }
+    }
+    LogisticRegression { weights: w, bias: b }
+}
+
+/// Returns predicted class-1 probabilities `[samples]`.
+pub fn LogisticRegression.predict_proba(model: LogisticRegression, x: Tensor) -> Tensor fails { Error } {
+    let logits = add_scalar(matvec(x, model.weights)?, model.bias)
+    sigmoid(logits)
+}
+
+/// Returns binary class predictions (`0` or `1`).
+pub fn LogisticRegression.predict(model: LogisticRegression, x: Tensor) -> Vec<u64> fails { Error } {
+    let probs = model.predict_proba(x)?
+    let out: Vec<u64> = Vec.with_capacity(probs.data.len())
+    for p in probs.data { out.push(if p >= 0.5 { 1u64 } else { 0u64 }) }
+    out
+}
+
+/// K-Nearest Neighbors classifier using Euclidean distance and majority voting.
+pub struct KnnClassifier {
+    pub x_train: Tensor,
+    pub y_train: Vec<u64>,
+    pub k: u64,
+    pub num_classes: u64,
+}
+
+/// Stores training data for lazy KNN inference.
+pub fn KnnClassifier.fit(
+    x: Tensor, y: [u64], k: u64, num_classes: u64,
+) -> KnnClassifier fails { Error } {
+    let (rows, _) = require_2d(x)?
+    if rows == 0u64 || k == 0u64 || num_classes == 0u64 { fail Error.EmptyTensor }
+    if y.len() != rows { fail Error.LengthMismatch { expected: rows, actual: y.len() } }
+    if k > rows { fail Error.InvalidParam { code: 101u64 } }
+    KnnClassifier { x_train: x.clone(), y_train: y.to_vec(), k, num_classes }
+}
+
+/// Predicts class labels for each row of `x: [queries, features]`.
+pub fn KnnClassifier.predict(knn: KnnClassifier, x: Tensor) -> Vec<u64> fails { Error } {
+    let (qrows, cols) = require_2d(x)?
+    let trows = knn.x_train.dims[0]
+    let tcols = knn.x_train.dims[1]
+    if cols != tcols { fail Error.ShapeMismatch { expected: tcols, actual: cols } }
+    let preds: Vec<u64> = Vec.with_capacity(qrows)
+    for qi in 0..qrows {
+        let dists: Vec<f64> = Vec.with_capacity(trows)
+        let idxs: Vec<u64> = Vec.with_capacity(trows)
+        for ti in 0..trows {
+            let d2 = 0.0
+            for j in 0..cols {
+                let d = x.data[qi * cols + j] - knn.x_train.data[ti * cols + j]
+                d2 += d * d
+            }
+            dists.push(d2)
+            idxs.push(ti)
+        }
+        // Select the k smallest distances.
+        for a in 0..knn.k {
+            let best = a
+            for b in (a + 1u64)..trows {
+                if dists[b] < dists[best] { best = b }
+            }
+            if best != a {
+                let td = dists[a]; dists[a] = dists[best]; dists[best] = td
+                let ti = idxs[a]; idxs[a] = idxs[best]; idxs[best] = ti
+            }
+        }
+        let votes: Vec<u64> = Vec.filled(knn.num_classes, 0u64)
+        for a in 0..knn.k {
+            let lbl = knn.y_train[idxs[a]]
+            votes[lbl] += 1u64
+        }
+        let best_c: u64 = 0u64
+        let best_v = votes[0]
+        for c in 1..knn.num_classes {
+            if votes[c] > best_v { best_v = votes[c]; best_c = c }
+        }
+        preds.push(best_c)
+    }
+    preds
+}
+
+/// Gaussian Naive Bayes classifier with per-class feature mean, variance, and log-priors.
+pub struct GaussianNb {
+    pub means: Tensor,
+    pub vars: Tensor,
+    pub log_priors: Vec<f64>,
+    pub num_classes: u64,
+    pub features: u64,
+}
+
+/// Fits a `GaussianNb` classifier on `x: [samples, features]` and integer labels `y`.
+pub fn GaussianNb.fit(x: Tensor, y: [u64], num_classes: u64, var_smoothing: f64) -> GaussianNb fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if rows == 0u64 || cols == 0u64 || num_classes == 0u64 { fail Error.EmptyTensor }
+    if y.len() != rows { fail Error.LengthMismatch { expected: rows, actual: y.len() } }
+    let counts: Vec<u64> = Vec.filled(num_classes, 0u64)
+    let means: Vec<f64> = Vec.filled(num_classes * cols, 0.0)
+    let vars: Vec<f64> = Vec.filled(num_classes * cols, 0.0)
+
+    for i in 0..rows {
+        let c = y[i]
+        if c >= num_classes { fail Error.IndexOutOfBounds { index: c, limit: num_classes } }
+        counts[c] += 1u64
+        for j in 0..cols { means[c * cols + j] += x.data[i * cols + j] }
+    }
+    for c in 0..num_classes {
+        if counts[c] > 0u64 {
+            let inv = 1.0 / counts[c].to_f64()
+            for j in 0..cols { means[c * cols + j] = means[c * cols + j] * inv }
+        }
+    }
+    for i in 0..rows {
+        let c = y[i]
+        for j in 0..cols {
+            let d = x.data[i * cols + j] - means[c * cols + j]
+            vars[c * cols + j] += d * d
+        }
+    }
+    let log_priors: Vec<f64> = Vec.with_capacity(num_classes)
+    let inv_r = 1.0 / rows.to_f64()
+    for c in 0..num_classes {
+        if counts[c] > 0u64 {
+            let inv = 1.0 / counts[c].to_f64()
+            for j in 0..cols { vars[c * cols + j] = vars[c * cols + j] * inv + var_smoothing }
+            log_priors.push((counts[c].to_f64() * inv_r).ln())
+        } else {
+            for j in 0..cols { vars[c * cols + j] = 1.0 + var_smoothing }
+            log_priors.push(-1e30)
+        }
+    }
+    GaussianNb {
+        means: Tensor { dims: [num_classes, cols], data: means },
+        vars: Tensor { dims: [num_classes, cols], data: vars },
+        log_priors,
+        num_classes,
+        features: cols,
+    }
+}
+
+/// Predicts class labels via maximum Gaussian log-posterior.
+pub fn GaussianNb.predict(nb: GaussianNb, x: Tensor) -> Vec<u64> fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if cols != nb.features { fail Error.ShapeMismatch { expected: nb.features, actual: cols } }
+    let preds: Vec<u64> = Vec.with_capacity(rows)
+    for i in 0..rows {
+        let best_c: u64 = 0u64
+        let best_lp = -1e300
+        for c in 0..nb.num_classes {
+            let lp = nb.log_priors[c]
+            for j in 0..cols {
+                let v = nb.vars.data[c * cols + j]
+                let d = x.data[i * cols + j] - nb.means.data[c * cols + j]
+                lp -= 0.5 * ((2.0 * PI * v).ln() + (d * d) / v)
+            }
+            if lp > best_lp {
+                best_lp = lp
+                best_c = c
+            }
+        }
+        preds.push(best_c)
+    }
+    preds
+}
+
+/// Unsupervised K-Means clustering result (Lloyd's algorithm).
+pub struct KMeansModel {
+    pub centroids: Tensor,
+    pub labels: Vec<u64>,
+    pub inertia: f64,
+    pub k: u64,
+}
+
+/// Fits K-Means on `x: [samples, features]` using deterministic initial centroids.
+pub fn kmeans_fit(x: Tensor, k: u64, max_iters: u64, mut rng: Rng) -> KMeansModel fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if rows == 0u64 || cols == 0u64 || k == 0u64 || k > rows {
+        fail Error.InvalidParam { code: 102u64 }
+    }
+    let perm = shuffled_indices(rows, mut rng)
+    let init_idx: Vec<u64> = Vec.with_capacity(k)
+    for c in 0..k { init_idx.push(perm[c]) }
+    let centroids = select_rows(x, init_idx.view_of())?
+    let labels: Vec<u64> = Vec.filled(rows, 0u64)
+    let inertia: f64 = 0.0
+
+    for _ in 0..max_iters {
+        let changed = false
+        inertia = 0.0
+        for i in 0..rows {
+            let best_c: u64 = 0u64
+            let best_d = 1e300
+            for c in 0..k {
+                let d2 = 0.0
+                for j in 0..cols {
+                    let d = x.data[i * cols + j] - centroids.data[c * cols + j]
+                    d2 += d * d
+                }
+                if d2 < best_d {
+                    best_d = d2
+                    best_c = c
+                }
+            }
+            inertia += best_d
+            if labels[i] != best_c {
+                labels[i] = best_c
+                changed = true
+            }
+        }
+        let sums: Vec<f64> = Vec.filled(k * cols, 0.0)
+        let cnts: Vec<u64> = Vec.filled(k, 0u64)
+        for i in 0..rows {
+            let c = labels[i]
+            cnts[c] += 1u64
+            for j in 0..cols { sums[c * cols + j] += x.data[i * cols + j] }
+        }
+        for c in 0..k {
+            if cnts[c] > 0u64 {
+                let inv = 1.0 / cnts[c].to_f64()
+                for j in 0..cols { centroids.data[c * cols + j] = sums[c * cols + j] * inv }
+            }
+        }
+        if !changed { break }
+    }
+    KMeansModel { centroids, labels, inertia, k }
+}

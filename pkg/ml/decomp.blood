@@ -1,0 +1,305 @@
+/// Numerical linear algebra decompositions (`cholesky`, `lu_decomp`, `solve_linear`, `det`,
+/// `inv`, `qr_decomp`, `eigh_jacobi`, `pca_fit_transform`).
+namespace ml
+
+/// Cholesky decomposition `A = L * L^T` for a symmetric positive-definite matrix `A: [n, n]`.
+pub fn cholesky(a: Tensor) -> Tensor fails { Error } {
+    let (m, n) = require_2d(a)?
+    if m != n { fail Error.ShapeMismatch { expected: m, actual: n } }
+    if n == 0u64 { fail Error.EmptyTensor }
+    let l: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..(i + 1u64) {
+            let s = a.data[i * n + j]
+            for k in 0..j {
+                s -= l[i * n + k] * l[j * n + k]
+            }
+            if i == j {
+                if s <= 0.0 || s.is_nan() { fail Error.InvalidParam { code: 90u64 } }
+                l[i * n + j] = s.sqrt()
+            } else {
+                l[i * n + j] = s / l[j * n + j]
+            }
+        }
+    }
+    Tensor { dims: [n, n], data: l }
+}
+
+/// Solves the dense square linear system `A * x = b` via Gaussian elimination with partial pivoting.
+/// Accepts `b: [n]` and returns `x: [n]`.
+pub fn solve_linear(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    let (m, n) = require_2d(a)?
+    if m != n { fail Error.ShapeMismatch { expected: m, actual: n } }
+    let bn = require_1d(b)?
+    if bn != n { fail Error.ShapeMismatch { expected: n, actual: bn } }
+    if n == 0u64 { fail Error.EmptyTensor }
+
+    let mat = a.data.clone()
+    let rhs = b.data.clone()
+
+    for col in 0..n {
+        // Partial pivot selection.
+        let pivot_row = col
+        let pivot_abs = mat[col * n + col].abs()
+        for r in (col + 1u64)..n {
+            let v = mat[r * n + col].abs()
+            if v > pivot_abs {
+                pivot_abs = v
+                pivot_row = r
+            }
+        }
+        if pivot_abs < 1e-14 { fail Error.InvalidParam { code: 91u64 } }
+        if pivot_row != col {
+            for j in col..n {
+                let tmp = mat[col * n + j]
+                mat[col * n + j] = mat[pivot_row * n + j]
+                mat[pivot_row * n + j] = tmp
+            }
+            let rt = rhs[col]
+            rhs[col] = rhs[pivot_row]
+            rhs[pivot_row] = rt
+        }
+        let piv = mat[col * n + col]
+        for r in (col + 1u64)..n {
+            let factor = mat[r * n + col] / piv
+            mat[r * n + col] = 0.0
+            for j in (col + 1u64)..n {
+                mat[r * n + j] -= factor * mat[col * n + j]
+            }
+            rhs[r] -= factor * rhs[col]
+        }
+    }
+
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let s = rhs[i]
+        for j in (i + 1u64)..n {
+            s -= mat[i * n + j] * x[j]
+        }
+        x[i] = s / mat[i * n + i]
+    }
+    Tensor { dims: [n], data: x }
+}
+
+/// Computes the determinant of a square matrix `A: [n, n]` via partial-pivoting LU elimination.
+pub fn det(a: Tensor) -> f64 fails { Error } {
+    let (m, n) = require_2d(a)?
+    if m != n { fail Error.ShapeMismatch { expected: m, actual: n } }
+    if n == 0u64 { return 1.0 }
+    let mat = a.data.clone()
+    let sign: f64 = 1.0
+    let prod: f64 = 1.0
+    for col in 0..n {
+        let pivot_row = col
+        let pivot_abs = mat[col * n + col].abs()
+        for r in (col + 1u64)..n {
+            let v = mat[r * n + col].abs()
+            if v > pivot_abs {
+                pivot_abs = v
+                pivot_row = r
+            }
+        }
+        if pivot_abs < 1e-15 { return 0.0 }
+        if pivot_row != col {
+            for j in col..n {
+                let tmp = mat[col * n + j]
+                mat[col * n + j] = mat[pivot_row * n + j]
+                mat[pivot_row * n + j] = tmp
+            }
+            sign = -sign
+        }
+        let piv = mat[col * n + col]
+        prod = prod * piv
+        for r in (col + 1u64)..n {
+            let factor = mat[r * n + col] / piv
+            for j in (col + 1u64)..n {
+                mat[r * n + j] -= factor * mat[col * n + j]
+            }
+        }
+    }
+    sign * prod
+}
+
+/// Computes the matrix inverse `A^-1` via Gauss-Jordan elimination with partial pivoting.
+pub fn inv(a: Tensor) -> Tensor fails { Error } {
+    let (m, n) = require_2d(a)?
+    if m != n { fail Error.ShapeMismatch { expected: m, actual: n } }
+    if n == 0u64 { fail Error.EmptyTensor }
+    let left = a.data.clone()
+    let right = Tensor.eye(n)?.data.clone()
+    for col in 0..n {
+        let pivot_row = col
+        let pivot_abs = left[col * n + col].abs()
+        for r in (col + 1u64)..n {
+            let v = left[r * n + col].abs()
+            if v > pivot_abs {
+                pivot_abs = v
+                pivot_row = r
+            }
+        }
+        if pivot_abs < 1e-14 { fail Error.InvalidParam { code: 92u64 } }
+        if pivot_row != col {
+            for j in 0..n {
+                let tl = left[col * n + j]
+                left[col * n + j] = left[pivot_row * n + j]
+                left[pivot_row * n + j] = tl
+                let tr = right[col * n + j]
+                right[col * n + j] = right[pivot_row * n + j]
+                right[pivot_row * n + j] = tr
+            }
+        }
+        let inv_piv = 1.0 / left[col * n + col]
+        for j in 0..n {
+            left[col * n + j] = left[col * n + j] * inv_piv
+            right[col * n + j] = right[col * n + j] * inv_piv
+        }
+        for r in 0..n {
+            if r == col { continue }
+            let factor = left[r * n + col]
+            if factor == 0.0 { continue }
+            for j in 0..n {
+                left[r * n + j] -= factor * left[col * n + j]
+                right[r * n + j] -= factor * right[col * n + j]
+            }
+        }
+    }
+    Tensor { dims: [n, n], data: right }
+}
+
+/// Thin QR decomposition `A = Q * R` via modified Gram-Schmidt (`A: [m, n]`, `m >= n`).
+/// Returns `(Q: [m, n], R: [n, n])`.
+pub fn qr_decomp(a: Tensor) -> (Tensor, Tensor) fails { Error } {
+    let (m, n) = require_2d(a)?
+    if m == 0u64 || n == 0u64 { fail Error.EmptyTensor }
+    if m < n { fail Error.InvalidParam { code: 93u64 } }
+    let q = a.data.clone()
+    let r: Vec<f64> = Vec.filled(n * n, 0.0)
+    for j in 0..n {
+        for prev in 0..j {
+            let dot_p = 0.0
+            for i in 0..m { dot_p += q[i * n + prev] * q[i * n + j] }
+            r[prev * n + j] = dot_p
+            for i in 0..m { q[i * n + j] -= dot_p * q[i * n + prev] }
+        }
+        let nrm_sq = 0.0
+        for i in 0..m {
+            let v = q[i * n + j]
+            nrm_sq += v * v
+        }
+        let nrm = nrm_sq.sqrt()
+        r[j * n + j] = nrm
+        if nrm > 1e-14 {
+            let inv_n = 1.0 / nrm
+            for i in 0..m { q[i * n + j] = q[i * n + j] * inv_n }
+        }
+    }
+    (Tensor { dims: [m, n], data: q }, Tensor { dims: [n, n], data: r })
+}
+
+/// Symmetric eigendecomposition via Jacobi rotations (`A = V * diag(vals) * V^T`).
+/// Returns `(eigenvalues: [n], eigenvectors: [n, n])` sorted in descending eigenvalue order.
+pub fn eigh_jacobi(a: Tensor, max_sweeps: u64, tol: f64) -> (Tensor, Tensor) fails { Error } {
+    let (m, n) = require_2d(a)?
+    if m != n { fail Error.ShapeMismatch { expected: m, actual: n } }
+    if n == 0u64 { fail Error.EmptyTensor }
+    let mat = a.data.clone()
+    let vecs = Tensor.eye(n)?.data.clone()
+
+    for _ in 0..max_sweeps {
+        let max_off = 0.0
+        let p: u64 = 0u64
+        let q: u64 = 0u64
+        for i in 0..n {
+            for j in (i + 1u64)..n {
+                let v = mat[i * n + j].abs()
+                if v > max_off {
+                    max_off = v
+                    p = i
+                    q = j
+                }
+            }
+        }
+        if max_off <= tol { break }
+        let app = mat[p * n + p]
+        let aqq = mat[q * n + q]
+        let apq = mat[p * n + q]
+        let phi = 0.5 * std.f64.atan2(2.0 * apq, aqq - app)
+        let c = phi.cos()
+        let s = phi.sin()
+
+        for k in 0..n {
+            if k == p || k == q { continue }
+            let mkp = mat[k * n + p]
+            let mkq = mat[k * n + q]
+            let np = c * mkp - s * mkq
+            let nq = s * mkp + c * mkq
+            mat[k * n + p] = np
+            mat[p * n + k] = np
+            mat[k * n + q] = nq
+            mat[q * n + k] = nq
+        }
+        mat[p * n + p] = c * c * app - 2.0 * s * c * apq + s * s * aqq
+        mat[q * n + q] = s * s * app + 2.0 * s * c * apq + c * c * aqq
+        mat[p * n + q] = 0.0
+        mat[q * n + p] = 0.0
+
+        for k in 0..n {
+            let vkp = vecs[k * n + p]
+            let vkq = vecs[k * n + q]
+            vecs[k * n + p] = c * vkp - s * vkq
+            vecs[k * n + q] = s * vkp + c * vkq
+        }
+    }
+
+    let vals: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { vals.push(mat[i * n + i]) }
+    // Selection-sort eigenvalues descending, swapping eigenvector columns in lockstep.
+    for i in 0..n {
+        let best = i
+        for j in (i + 1u64)..n {
+            if vals[j] > vals[best] { best = j }
+        }
+        if best != i {
+            let tv = vals[i]
+            vals[i] = vals[best]
+            vals[best] = tv
+            for r in 0..n {
+                let te = vecs[r * n + i]
+                vecs[r * n + i] = vecs[r * n + best]
+                vecs[r * n + best] = te
+            }
+        }
+    }
+    (Tensor { dims: [n], data: vals }, Tensor { dims: [n, n], data: vecs })
+}
+
+/// Principal Component Analysis (`x: [samples, features]` -> top `k` components).
+/// Returns `(projected: [samples, k], components: [features, k], eigenvalues: [k])`.
+pub fn pca_fit_transform(x: Tensor, k: u64) -> (Tensor, Tensor, Tensor) fails { Error } {
+    let (rows, cols) = require_2d(x)?
+    if rows < 2u64 || cols == 0u64 || k == 0u64 || k > cols {
+        fail Error.InvalidParam { code: 94u64 }
+    }
+    let sc_mean = mean_axis(x, 0u64)?
+    let centered: Vec<f64> = Vec.filled(x.data.len(), 0.0)
+    for i in 0..rows {
+        let off = i * cols
+        for j in 0..cols {
+            centered[off + j] = x.data[off + j] - sc_mean.data[j]
+        }
+    }
+    let xc = Tensor { dims: [rows, cols], data: centered }
+    let cov = scale(matmul_at_b(xc, xc)?, 1.0 / (rows - 1u64).to_f64())
+    let (eigvals, eigvecs) = eigh_jacobi(cov, 100u64, 1e-12)?
+    let comps: Vec<f64> = Vec.with_capacity(cols * k)
+    for i in 0..cols {
+        for j in 0..k { comps.push(eigvecs.data[i * cols + j]) }
+    }
+    let comp_t = Tensor { dims: [cols, k], data: comps }
+    let top_vals: Vec<f64> = Vec.with_capacity(k)
+    for j in 0..k { top_vals.push(eigvals.data[j]) }
+    let proj = matmul(xc, comp_t)?
+    (proj, comp_t, Tensor { dims: [k], data: top_vals })
+}

@@ -1,0 +1,187 @@
+/// Pure-Blood NLP tokenizers: byte-level `ByteTokenizer`, `WordTokenizer`, and `BpeTokenizer`.
+namespace ml
+
+/// Simple byte-level tokenizer (256 tokens `0..255`, zero training required, lossless round-trip).
+pub fn byte_encode(text: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(text.len)
+    for i in 0..text.len { out.push(text.byte(i).to_u64()) }
+    out
+}
+
+/// Decodes byte token IDs back into a UTF-8 `str` (lossy on invalid byte sequences).
+pub fn byte_decode(ids: [u64]) -> str fails { Error } {
+    let bytes: Vec<u8> = Vec.with_capacity(ids.len())
+    for id in ids {
+        if id > 255u64 { fail Error.IndexOutOfBounds { index: id, limit: 256u64 } }
+        bytes.push(id.to_u8())
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Whitespace word tokenizer with `<pad>=0`, `<unk>=1`, `<bos>=2`, `<eos>=3`.
+pub struct WordTokenizer {
+    pub vocab: Vec<str>,
+    pub pad_id: u64,
+    pub unk_id: u64,
+    pub bos_id: u64,
+    pub eos_id: u64,
+}
+
+/// Builds a `WordTokenizer` vocabulary from space-separated words in `corpus`.
+pub fn WordTokenizer.fit(corpus: str) -> WordTokenizer {
+    let vocab: Vec<str> = ["<pad>", "<unk>", "<bos>", "<eos>"]
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= corpus.len {
+        let is_sep = i == corpus.len || corpus.byte(i) == ' ' || corpus.byte(i) == '\n' || corpus.byte(i) == '\t' || corpus.byte(i) == '\r'
+        if is_sep {
+            if i > start {
+                let word = corpus[start..i].clone()
+                let found = for existing in vocab {
+                    if existing == word { break true }
+                } else { false }
+                if !found { vocab.push(word) }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    WordTokenizer { vocab, pad_id: 0u64, unk_id: 1u64, bos_id: 2u64, eos_id: 3u64 }
+}
+
+/// Vocabulary size including special tokens.
+pub fn WordTokenizer.vocab_size(tok: WordTokenizer) -> u64 { tok.vocab.len() }
+
+/// Looks up `word` in the vocabulary, returning `unk_id` if unseen.
+pub fn WordTokenizer.lookup(tok: WordTokenizer, word: str) -> u64 {
+    for i in 0..tok.vocab.len() {
+        if tok.vocab[i] == word { return i }
+    }
+    tok.unk_id
+}
+
+/// Encodes `text` into token IDs (optionally wrapping with `<bos>` and `<eos>`).
+pub fn WordTokenizer.encode(tok: WordTokenizer, text: str, add_special: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if add_special { out.push(tok.bos_id) }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= text.len {
+        let is_sep = i == text.len || text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\t' || text.byte(i) == '\r'
+        if is_sep {
+            if i > start {
+                out.push(tok.lookup(text[start..i]))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if add_special { out.push(tok.eos_id) }
+    out
+}
+
+/// Decodes token IDs into a space-joined `str` (skipping `<pad>`, `<bos>`, `<eos>`).
+pub fn WordTokenizer.decode(tok: WordTokenizer, ids: [u64]) -> str fails { Error } {
+    let out = ""
+    let first = true
+    for id in ids {
+        if id >= tok.vocab.len() {
+            fail Error.IndexOutOfBounds { index: id, limit: tok.vocab.len() }
+        }
+        if id == tok.pad_id || id == tok.bos_id || id == tok.eos_id { continue }
+        if !first { out.push(" ") }
+        out.push(tok.vocab[id])
+        first = false
+    }
+    out
+}
+
+/// One learned Byte-Pair Encoding merge rule: `(left, right) -> new_id`.
+@derive(Copy, std.Eq, std.Show)
+pub struct BpeMerge {
+    pub left: u64,
+    pub right: u64,
+    pub new_id: u64,
+}
+
+/// Pure-Blood Byte-Pair Encoding (BPE) tokenizer trained over raw bytes (`0..255`).
+pub struct BpeTokenizer {
+    pub merges: Vec<BpeMerge>,
+    pub vocab_size: u64,
+}
+
+priv fn bpe_replace_pair(ids: [u64], left: u64, right: u64, new_id: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(ids.len())
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if i + 1u64 < ids.len() && ids[i] == left && ids[i + 1u64] == right {
+            out.push(new_id)
+            i += 2u64
+        } else {
+            out.push(ids[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Trains a byte-level BPE tokenizer performing up to `num_merges` merges on `corpus`.
+pub fn BpeTokenizer.train(corpus: str, num_merges: u64) -> BpeTokenizer {
+    let ids = byte_encode(corpus)
+    let merges: Vec<BpeMerge> = []
+    let next_id: u64 = 256u64
+    for _ in 0..num_merges {
+        if ids.len() < 2u64 { break }
+        let best_l: u64 = 0u64
+        let best_r: u64 = 0u64
+        let best_cnt: u64 = 1u64
+        for i in 0..(ids.len() - 1u64) {
+            let l = ids[i]
+            let r = ids[i + 1u64]
+            let cnt: u64 = 0u64
+            for j in i..(ids.len() - 1u64) {
+                if ids[j] == l && ids[j + 1u64] == r { cnt += 1u64 }
+            }
+            if cnt > best_cnt {
+                best_cnt = cnt
+                best_l = l
+                best_r = r
+            }
+        }
+        if best_cnt < 2u64 { break }
+        merges.push(BpeMerge { left: best_l, right: best_r, new_id: next_id })
+        ids = bpe_replace_pair(ids.view_of(), best_l, best_r, next_id)
+        next_id += 1u64
+    }
+    BpeTokenizer { merges, vocab_size: next_id }
+}
+
+/// Encodes `text` by applying learned BPE merge rules in training order.
+pub fn BpeTokenizer.encode(tok: BpeTokenizer, text: str) -> Vec<u64> {
+    let ids = byte_encode(text)
+    for m in tok.merges {
+        ids = bpe_replace_pair(ids.view_of(), m.left, m.right, m.new_id)
+    }
+    ids
+}
+
+/// Decodes BPE token IDs back to the exact original UTF-8 text (lossy on invalid bytes).
+pub fn BpeTokenizer.decode(tok: BpeTokenizer, ids: [u64]) -> str fails { Error } {
+    let cur: Vec<u64> = ids.to_vec()
+    let mi = tok.merges.len()
+    while mi > 0u64 {
+        mi -= 1u64
+        let m = tok.merges[mi]
+        let expanded: Vec<u64> = Vec.with_capacity(cur.len())
+        for id in cur {
+            if id == m.new_id {
+                expanded.push(m.left)
+                expanded.push(m.right)
+            } else {
+                expanded.push(id)
+            }
+        }
+        cur = expanded
+    }
+    byte_decode(cur.view_of())?
+}

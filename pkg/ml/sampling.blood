@@ -1,0 +1,158 @@
+/// LLM decoding & KV-cache utilities: top-k filtering, top-p (nucleus) filtering,
+/// repetition penalty, combined top-k/top-p sampling, and incremental `KvCache`.
+namespace ml
+
+/// Keeps only the `k` largest logits in a 1-D vector, setting all others to `-1e30`.
+pub fn top_k_filter(logits: Tensor, k: u64) -> Tensor fails { Error } {
+    let n = require_1d(logits)?
+    if n == 0u64 { fail Error.EmptyTensor }
+    if k == 0u64 || k >= n { return logits.clone() }
+    let sorted = logits.data.clone()
+    // Find the k-th largest threshold via partial selection sort.
+    for i in 0..k {
+        let best = i
+        for j in (i + 1u64)..n {
+            if sorted[j] > sorted[best] { best = j }
+        }
+        if best != i {
+            let t = sorted[i]; sorted[i] = sorted[best]; sorted[best] = t
+        }
+    }
+    let thresh = sorted[k - 1u64]
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for v in logits.data {
+        out.push(if v >= thresh { v } else { -1e30 })
+    }
+    Tensor { dims: [n], data: out }
+}
+
+/// Nucleus (top-p) filtering: keeps the smallest set of highest-probability tokens whose
+/// cumulative probability mass reaches at least `p`, masking the rest to `-1e30`.
+pub fn top_p_filter(logits: Tensor, p: f64) -> Tensor fails { Error } {
+    let n = require_1d(logits)?
+    if n == 0u64 { fail Error.EmptyTensor }
+    if p <= 0.0 || p > 1.0 { fail Error.InvalidParam { code: 110u64 } }
+    if p >= 1.0 { return logits.clone() }
+    let probs = softmax(logits)?
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    // Sort indices by descending probability.
+    for i in 0..n {
+        let best = i
+        for j in (i + 1u64)..n {
+            if probs.data[order[j]] > probs.data[order[best]] { best = j }
+        }
+        if best != i {
+            let t = order[i]; order[i] = order[best]; order[best] = t
+        }
+    }
+    let out: Vec<f64> = Vec.filled(n, -1e30)
+    let cum = 0.0
+    for i in 0..n {
+        let idx = order[i]
+        out[idx] = logits.data[idx]
+        cum += probs.data[idx]
+        if cum >= p { break }
+    }
+    Tensor { dims: [n], data: out }
+}
+
+/// Applies HuggingFace-style repetition penalty to tokens listed in `seen_tokens`.
+pub fn apply_repetition_penalty(logits: Tensor, seen_tokens: [u64], penalty: f64) -> Tensor fails { Error } {
+    let n = require_1d(logits)?
+    if penalty <= 0.0 || !penalty.is_finite() { fail Error.InvalidParam { code: 111u64 } }
+    let out = logits.data.clone()
+    for tok in seen_tokens {
+        if tok >= n { fail Error.IndexOutOfBounds { index: tok, limit: n } }
+        let v = out[tok]
+        out[tok] = if v > 0.0 { v / penalty } else { v * penalty }
+    }
+    Tensor { dims: [n], data: out }
+}
+
+/// Combined temperature + top-k + top-p (nucleus) sampler returning a token ID.
+pub fn sample_top_k_top_p(
+    logits: Tensor, temperature: f64, top_k: u64, top_p: f64, mut rng: Rng,
+) -> u64 fails { Error } {
+    if temperature <= 0.0 { return argmax(logits)? }
+    let filtered = top_k_filter(logits, top_k)?
+    let nucleus = top_p_filter(filtered, top_p)?
+    sample_temperature(nucleus, temperature, mut rng)?
+}
+
+/// Incremental Key/Value cache for autoregressive Transformer decoding.
+pub struct KvCache {
+    pub k_rows: Vec<f64>,
+    pub v_rows: Vec<f64>,
+    pub seq_len: u64,
+    pub d_model: u64,
+}
+
+/// Creates an empty `KvCache` for model width `d_model`.
+pub fn KvCache.new(d_model: u64) -> KvCache fails { Error } {
+    if d_model == 0u64 { fail Error.EmptyTensor }
+    KvCache { k_rows: [], v_rows: [], seq_len: 0u64, d_model }
+}
+
+/// Clears cached keys and values without dropping outer allocations.
+pub fn KvCache.clear(mut cache: KvCache) {
+    cache.k_rows.clear()
+    cache.v_rows.clear()
+    cache.seq_len = 0u64
+}
+
+/// Appends one or more `[new_len, d_model]` key/value rows to the cache.
+pub fn KvCache.append(mut cache: KvCache, k: Tensor, v: Tensor) fails { Error } {
+    let (kn, kd) = require_2d(k)?
+    let (vn, vd) = require_2d(v)?
+    if kd != cache.d_model || vd != cache.d_model {
+        fail Error.ShapeMismatch { expected: cache.d_model, actual: kd }
+    }
+    if kn != vn { fail Error.ShapeMismatch { expected: kn, actual: vn } }
+    for x in k.data { cache.k_rows.push(x) }
+    for x in v.data { cache.v_rows.push(x) }
+    cache.seq_len += kn
+}
+
+/// Computes single-token scaled dot-product attention using all cached keys/values.
+/// `q_vec: [d_model]` -> context vector `[d_model]`.
+pub fn KvCache.attend_one(cache: KvCache, q_vec: Tensor, n_heads: u64) -> Tensor fails { Error } {
+    let qd = require_1d(q_vec)?
+    if qd != cache.d_model { fail Error.ShapeMismatch { expected: cache.d_model, actual: qd } }
+    if cache.seq_len == 0u64 { fail Error.EmptyTensor }
+    if n_heads == 0u64 || cache.d_model % n_heads != 0u64 { fail Error.InvalidParam { code: 112u64 } }
+    let dm = cache.d_model
+    let hd = dm / n_heads
+    let scale_f = 1.0 / hd.to_f64().sqrt()
+    let ctx: Vec<f64> = Vec.filled(dm, 0.0)
+    let scores: Vec<f64> = Vec.filled(cache.seq_len, 0.0)
+    for h in 0..n_heads {
+        let h_off = h * hd
+        let mx = -1e300
+        for j in 0..cache.seq_len {
+            let dot_v = 0.0
+            let kj_off = j * dm + h_off
+            for d in 0..hd {
+                dot_v = std.f64.fma(q_vec.data[h_off + d], cache.k_rows[kj_off + d], dot_v)
+            }
+            let s = dot_v * scale_f
+            scores[j] = s
+            if s > mx { mx = s }
+        }
+        let sum_e = 0.0
+        for j in 0..cache.seq_len {
+            let e = (scores[j] - mx).exp()
+            scores[j] = e
+            sum_e += e
+        }
+        let inv_s = 1.0 / sum_e
+        for d in 0..hd {
+            let acc = 0.0
+            for j in 0..cache.seq_len {
+                acc = std.f64.fma(scores[j] * inv_s, cache.v_rows[j * dm + h_off + d], acc)
+            }
+            ctx[h_off + d] = acc
+        }
+    }
+    Tensor { dims: [dm], data: ctx }
+}
