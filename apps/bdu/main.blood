@@ -416,7 +416,9 @@ priv fn load_import(opts: AppOpts) -> (Tree, u64) needs { std.sys.Fs, std.sys.St
     }
     let t0: u64 = std.perf.now_ns()
     let data: std.bytes.Bytes = read_ncdu_source_os(src)?
-    (import_ncdu(data.view_of())?, (std.perf.now_ns() - t0) / 1_000_000u64)
+    let t: Tree = import_ncdu(data.view_of())?
+    t.count_links = opts.scan.count_links
+    (t, (std.perf.now_ns() - t0) / 1_000_000u64)
 }
 
 /// The scan root's tree and its still-active scanner; the caller checks `root_errno`, so a root
