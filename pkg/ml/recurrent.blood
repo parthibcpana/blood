@@ -1,0 +1,202 @@
+/// Recurrent sequence layers (`RnnCell`, `GruCell`, `LstmCell`) and positional encodings
+/// (sinusoidal Vaswani encoding and Rotary Positional Embeddings / RoPE).
+namespace ml
+
+/// Single-step Elman RNN cell (`h' = tanh(x W_ih + h W_hh + b)`).
+pub struct RnnCell {
+    pub w_ih: Tensor,
+    pub w_hh: Tensor,
+    pub bias: Tensor,
+    pub in_dim: u64,
+    pub hidden_dim: u64,
+}
+
+/// Creates an `RnnCell` initialized with Xavier uniform weights and zero bias.
+pub fn RnnCell.new(in_dim: u64, hidden_dim: u64, mut rng: Rng) -> RnnCell fails { Error } {
+    RnnCell {
+        w_ih: Tensor.xavier_uniform(in_dim, hidden_dim, mut rng)?,
+        w_hh: Tensor.xavier_uniform(hidden_dim, hidden_dim, mut rng)?,
+        bias: Tensor.zeros([hidden_dim])?,
+        in_dim,
+        hidden_dim,
+    }
+}
+
+/// Steps the RNN cell once for `x: [batch, in_dim]` and `h: [batch, hidden_dim]`.
+pub fn RnnCell.step(cell: RnnCell, x: Tensor, h: Tensor) -> Tensor fails { Error } {
+    let xw = matmul(x, cell.w_ih)?
+    let hw = matmul(h, cell.w_hh)?
+    tanh_t(add_bias_rows(add(xw, hw)?, cell.bias)?)
+}
+
+/// Unrolls `cell` over a sequence `xs: [seq_len, in_dim]` starting from zero hidden state.
+/// Returns all hidden states `[seq_len, hidden_dim]`.
+pub fn RnnCell.unroll(cell: RnnCell, xs: Tensor) -> Tensor fails { Error } {
+    let (seq_len, d) = require_2d(xs)?
+    if d != cell.in_dim { fail Error.ShapeMismatch { expected: cell.in_dim, actual: d } }
+    let h = Tensor.zeros([1u64, cell.hidden_dim])?
+    let out: Vec<f64> = Vec.with_capacity(seq_len * cell.hidden_dim)
+    for t in 0..seq_len {
+        let xt = xs.slice_rows(t, t + 1u64)?
+        h = cell.step(xt, h)?
+        for v in h.data { out.push(v) }
+    }
+    Tensor { dims: [seq_len, cell.hidden_dim], data: out }
+}
+
+/// Gated Recurrent Unit (GRU) cell.
+pub struct GruCell {
+    pub w_z: Linear,
+    pub u_z: Linear,
+    pub w_r: Linear,
+    pub u_r: Linear,
+    pub w_n: Linear,
+    pub u_n: Linear,
+    pub in_dim: u64,
+    pub hidden_dim: u64,
+}
+
+/// Creates a `GruCell` with Xavier-initialized gates.
+pub fn GruCell.new(in_dim: u64, hidden_dim: u64, mut rng: Rng) -> GruCell fails { Error } {
+    GruCell {
+        w_z: Linear.new(in_dim, hidden_dim, mut rng)?,
+        u_z: Linear.new(hidden_dim, hidden_dim, mut rng)?,
+        w_r: Linear.new(in_dim, hidden_dim, mut rng)?,
+        u_r: Linear.new(hidden_dim, hidden_dim, mut rng)?,
+        w_n: Linear.new(in_dim, hidden_dim, mut rng)?,
+        u_n: Linear.new(hidden_dim, hidden_dim, mut rng)?,
+        in_dim,
+        hidden_dim,
+    }
+}
+
+/// Advances the GRU cell by one step (`x: [batch, in_dim]`, `h: [batch, hidden_dim]`).
+pub fn GruCell.step(cell: GruCell, x: Tensor, h: Tensor) -> Tensor fails { Error } {
+    let z = sigmoid(add(cell.w_z.forward(x)?, cell.u_z.forward(h)?)?)
+    let r = sigmoid(add(cell.w_r.forward(x)?, cell.u_r.forward(h)?)?)
+    let rh = mul(r, h)?
+    let n = tanh_t(add(cell.w_n.forward(x)?, cell.u_n.forward(rh)?)?)
+    let one_minus_z = add_scalar(neg(z), 1.0)
+    add(mul(one_minus_z, n)?, mul(z, h)?)?
+}
+
+/// Unrolls `cell` over `xs: [seq_len, in_dim]`, returning all hidden states `[seq_len, hidden_dim]`.
+pub fn GruCell.unroll(cell: GruCell, xs: Tensor) -> Tensor fails { Error } {
+    let (seq_len, d) = require_2d(xs)?
+    if d != cell.in_dim { fail Error.ShapeMismatch { expected: cell.in_dim, actual: d } }
+    let h = Tensor.zeros([1u64, cell.hidden_dim])?
+    let out: Vec<f64> = Vec.with_capacity(seq_len * cell.hidden_dim)
+    for t in 0..seq_len {
+        let xt = xs.slice_rows(t, t + 1u64)?
+        h = cell.step(xt, h)?
+        for v in h.data { out.push(v) }
+    }
+    Tensor { dims: [seq_len, cell.hidden_dim], data: out }
+}
+
+/// Long Short-Term Memory (LSTM) cell.
+pub struct LstmCell {
+    pub w_i: Linear,
+    pub u_i: Linear,
+    pub w_f: Linear,
+    pub u_f: Linear,
+    pub w_g: Linear,
+    pub u_g: Linear,
+    pub w_o: Linear,
+    pub u_o: Linear,
+    pub in_dim: u64,
+    pub hidden_dim: u64,
+}
+
+/// Creates an `LstmCell` with Xavier-initialized gates.
+pub fn LstmCell.new(in_dim: u64, hidden_dim: u64, mut rng: Rng) -> LstmCell fails { Error } {
+    LstmCell {
+        w_i: Linear.new(in_dim, hidden_dim, mut rng)?,
+        u_i: Linear.new(hidden_dim, hidden_dim, mut rng)?,
+        w_f: Linear.new(in_dim, hidden_dim, mut rng)?,
+        u_f: Linear.new(hidden_dim, hidden_dim, mut rng)?,
+        w_g: Linear.new(in_dim, hidden_dim, mut rng)?,
+        u_g: Linear.new(hidden_dim, hidden_dim, mut rng)?,
+        w_o: Linear.new(in_dim, hidden_dim, mut rng)?,
+        u_o: Linear.new(hidden_dim, hidden_dim, mut rng)?,
+        in_dim,
+        hidden_dim,
+    }
+}
+
+/// Advances the LSTM cell by one step, returning `(next_h, next_c)`.
+pub fn LstmCell.step(cell: LstmCell, x: Tensor, h: Tensor, c: Tensor) -> (Tensor, Tensor) fails { Error } {
+    let i = sigmoid(add(cell.w_i.forward(x)?, cell.u_i.forward(h)?)?)
+    let f = sigmoid(add(cell.w_f.forward(x)?, cell.u_f.forward(h)?)?)
+    let g = tanh_t(add(cell.w_g.forward(x)?, cell.u_g.forward(h)?)?)
+    let o = sigmoid(add(cell.w_o.forward(x)?, cell.u_o.forward(h)?)?)
+    let next_c = add(mul(f, c)?, mul(i, g)?)?
+    let next_h = mul(o, tanh_t(next_c))?
+    (next_h, next_c)
+}
+
+/// Unrolls `cell` over `xs: [seq_len, in_dim]`, returning `(all_h, final_c)`.
+pub fn LstmCell.unroll(cell: LstmCell, xs: Tensor) -> (Tensor, Tensor) fails { Error } {
+    let (seq_len, d) = require_2d(xs)?
+    if d != cell.in_dim { fail Error.ShapeMismatch { expected: cell.in_dim, actual: d } }
+    let h = Tensor.zeros([1u64, cell.hidden_dim])?
+    let c = Tensor.zeros([1u64, cell.hidden_dim])?
+    let out: Vec<f64> = Vec.with_capacity(seq_len * cell.hidden_dim)
+    for t in 0..seq_len {
+        let xt = xs.slice_rows(t, t + 1u64)?
+        let (nh, nc) = cell.step(xt, h, c)?
+        h = nh
+        c = nc
+        for v in h.data { out.push(v) }
+    }
+    (Tensor { dims: [seq_len, cell.hidden_dim], data: out }, c)
+}
+
+/// Sinusoidal positional encoding table `[max_len, d_model]` (Vaswani et al., 2017).
+pub fn sinusoidal_positional_encoding(max_len: u64, d_model: u64) -> Tensor fails { Error } {
+    if max_len == 0u64 || d_model == 0u64 { fail Error.EmptyTensor }
+    let total = checked_mul(max_len, d_model)?
+    let out: Vec<f64> = Vec.filled(total, 0.0)
+    let dm_f = d_model.to_f64()
+    for pos in 0..max_len {
+        let p = pos.to_f64()
+        let off = pos * d_model
+        let i: u64 = 0u64
+        while i < d_model {
+            let exp = (i.to_f64() / dm_f)
+            let denom = std.f64.pow(10000.0, exp)
+            let angle = p / denom
+            out[off + i] = angle.sin()
+            if i + 1u64 < d_model { out[off + i + 1u64] = angle.cos() }
+            i += 2u64
+        }
+    }
+    Tensor { dims: [max_len, d_model], data: out }
+}
+
+/// Applies Rotary Positional Embeddings (RoPE) to `x: [seq_len, dim]` (even `dim`).
+/// Preserves the Euclidean norm of every token vector.
+pub fn rope_apply(x: Tensor, pos_offset: u64, base: f64) -> Tensor fails { Error } {
+    let (seq_len, dim) = require_2d(x)?
+    if dim == 0u64 || dim % 2u64 != 0u64 { fail Error.InvalidParam { code: 60u64 } }
+    if base <= 0.0 || !base.is_finite() { fail Error.InvalidParam { code: 61u64 } }
+    let out: Vec<f64> = Vec.filled(x.data.len(), 0.0)
+    let dm_f = dim.to_f64()
+    for t in 0..seq_len {
+        let p = (pos_offset + t).to_f64()
+        let off = t * dim
+        let i: u64 = 0u64
+        while i < dim {
+            let freq = 1.0 / std.f64.pow(base, i.to_f64() / dm_f)
+            let theta = p * freq
+            let cs = theta.cos()
+            let sn = theta.sin()
+            let x0 = x.data[off + i]
+            let x1 = x.data[off + i + 1u64]
+            out[off + i] = x0 * cs - x1 * sn
+            out[off + i + 1u64] = x0 * sn + x1 * cs
+            i += 2u64
+        }
+    }
+    Tensor { dims: [seq_len, dim], data: out }
+}

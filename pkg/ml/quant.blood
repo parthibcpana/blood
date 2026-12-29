@@ -1,0 +1,128 @@
+/// Post-training quantization (`int8` symmetric, affine, per-channel) and quantized matmul.
+namespace ml
+
+/// Symmetrically quantized `int8` tensor representation (`x ≈ q * scale`).
+pub struct QuantTensorI8 {
+    pub dims: Vec<u64>,
+    pub data: Vec<i8>,
+    pub scale: f64,
+}
+
+/// Symmetrically quantizes `t` into `[-127, 127]` with a single floating-point scale.
+pub fn quantize_i8_symmetric(t: Tensor) -> QuantTensorI8 fails { Error } {
+    if t.is_empty() { fail Error.EmptyTensor }
+    let max_abs = 0.0
+    for v in t.data {
+        let a = v.abs()
+        if a > max_abs { max_abs = a }
+    }
+    let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 }
+    let inv = 1.0 / scale
+    let q: Vec<i8> = Vec.with_capacity(t.data.len())
+    for v in t.data {
+        let r = (v * inv).round()
+        let clamped = if r < -127.0 { -127.0 } else if r > 127.0 { 127.0 } else { r }
+        q.push(clamped.to_i64().to_i8())
+    }
+    QuantTensorI8 { dims: t.dims.clone(), data: q, scale }
+}
+
+/// Dequantizes a `QuantTensorI8` back to `f64` `Tensor`.
+pub fn dequantize_i8_symmetric(qt: QuantTensorI8) -> Tensor {
+    let data: Vec<f64> = Vec.with_capacity(qt.data.len())
+    for v in qt.data { data.push(v.to_i64().to_f64() * qt.scale) }
+    Tensor { dims: qt.dims.clone(), data }
+}
+
+/// Affinely (asymmetric) quantized `u8` tensor (`x ≈ (q - zero_point) * scale`).
+pub struct QuantTensorU8 {
+    pub dims: Vec<u64>,
+    pub data: Vec<u8>,
+    pub scale: f64,
+    pub zero_point: u8,
+}
+
+/// Asymmetrically quantizes `t` into `[0, 255]`.
+pub fn quantize_u8_affine(t: Tensor) -> QuantTensorU8 fails { Error } {
+    if t.is_empty() { fail Error.EmptyTensor }
+    let mn = min_all(t)?
+    let mx = max_all(t)?
+    let span = mx - mn
+    let scale = if span == 0.0 { 1.0 } else { span / 255.0 }
+    let inv = 1.0 / scale
+    let zp_f = (-mn * inv).round()
+    let zp_c = if zp_f < 0.0 { 0.0 } else if zp_f > 255.0 { 255.0 } else { zp_f }
+    let zp = zp_c.to_u64().to_u8()
+    let q: Vec<u8> = Vec.with_capacity(t.data.len())
+    for v in t.data {
+        let r = (v * inv + zp_c).round()
+        let clamped = if r < 0.0 { 0.0 } else if r > 255.0 { 255.0 } else { r }
+        q.push(clamped.to_u64().to_u8())
+    }
+    QuantTensorU8 { dims: t.dims.clone(), data: q, scale, zero_point: zp }
+}
+
+/// Dequantizes a `QuantTensorU8` back to `f64` `Tensor`.
+pub fn dequantize_u8_affine(qt: QuantTensorU8) -> Tensor {
+    let zp = qt.zero_point.to_i64().to_f64()
+    let data: Vec<f64> = Vec.with_capacity(qt.data.len())
+    for v in qt.data { data.push((v.to_i64().to_f64() - zp) * qt.scale) }
+    Tensor { dims: qt.dims.clone(), data }
+}
+
+/// Per-output-channel symmetrically quantized 2-D weight matrix `[in_dim, out_dim]`.
+pub struct QuantWeightI8 {
+    pub in_dim: u64,
+    pub out_dim: u64,
+    pub data: Vec<i8>,
+    pub scales: Vec<f64>,
+}
+
+/// Quantizes each column (output channel) of `w: [in_dim, out_dim]` independently to `i8`.
+pub fn quantize_weight_per_channel(w: Tensor) -> QuantWeightI8 fails { Error } {
+    let (in_dim, out_dim) = require_2d(w)?
+    if in_dim == 0u64 || out_dim == 0u64 { fail Error.EmptyTensor }
+    let data: Vec<i8> = Vec.filled(w.data.len(), 0i8)
+    let scales: Vec<f64> = Vec.filled(out_dim, 1.0)
+    for j in 0..out_dim {
+        let max_abs = 0.0
+        for i in 0..in_dim {
+            let a = w.data[i * out_dim + j].abs()
+            if a > max_abs { max_abs = a }
+        }
+        let sc = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 }
+        let inv = 1.0 / sc
+        scales[j] = sc
+        for i in 0..in_dim {
+            let r = (w.data[i * out_dim + j] * inv).round()
+            let c = if r < -127.0 { -127.0 } else if r > 127.0 { 127.0 } else { r }
+            data[i * out_dim + j] = c.to_i64().to_i8()
+        }
+    }
+    QuantWeightI8 { in_dim, out_dim, data, scales }
+}
+
+/// Computes `x * dequant(w)` directly without materializing the full `f64` weight matrix.
+pub fn matmul_quant_i8(x: Tensor, qw: QuantWeightI8) -> Tensor fails { Error } {
+    let (m, k) = require_2d(x)?
+    if k != qw.in_dim { fail Error.ShapeMismatch { expected: qw.in_dim, actual: k } }
+    let n = qw.out_dim
+    let total = checked_mul(m, n)?
+    let out: Vec<f64> = Vec.filled(total, 0.0)
+    for i in 0..m {
+        let x_off = i * k
+        let o_off = i * n
+        for p in 0..k {
+            let xv = x.data[x_off + p]
+            if xv == 0.0 { continue }
+            let w_off = p * n
+            for j in 0..n {
+                out[o_off + j] = std.f64.fma(xv, qw.data[w_off + j].to_i64().to_f64(), out[o_off + j])
+            }
+        }
+        for j in 0..n {
+            out[o_off + j] = out[o_off + j] * qw.scales[j]
+        }
+    }
+    Tensor { dims: [m, n], data: out }
+}

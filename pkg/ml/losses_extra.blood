@@ -1,0 +1,112 @@
+/// Additional PyTorch-parity loss functions and L1/L2 regularization penalties.
+namespace ml
+
+/// Mean KL divergence `mean(target * (ln(target) - log_pred))` for probability targets
+/// and log-probability predictions (clamps target at `1e-12` to avoid `0 * -inf`).
+pub fn kl_div_loss(log_pred: Tensor, target: Tensor) -> f64 fails { Error } {
+    require_same_shape(log_pred, target)?
+    if log_pred.is_empty() { fail Error.EmptyTensor }
+    let s = 0.0
+    for i in 0..target.data.len() {
+        let t = target.data[i]
+        if t > 0.0 {
+            s += t * (t.ln() - log_pred.data[i])
+        }
+    }
+    s / log_pred.data.len().to_f64()
+}
+
+/// Cosine embedding loss for a pair of equal-length 1-D embeddings (`label` is `+1.0` for
+/// similar or `-1.0` for dissimilar).
+pub fn cosine_embedding_loss(a: Tensor, b: Tensor, label: f64, margin: f64) -> f64 fails { Error } {
+    let sim = cosine_similarity(a, b)?
+    if label >= 0.0 {
+        1.0 - sim
+    } else {
+        let d = sim - margin
+        if d > 0.0 { d } else { 0.0 }
+    }
+}
+
+/// Multi-margin hinge loss `mean(max(0, 1 - target * score))` (targets in `{-1.0, +1.0}`).
+pub fn hinge_loss(scores: Tensor, targets: Tensor) -> f64 fails { Error } {
+    require_same_shape(scores, targets)?
+    if scores.is_empty() { fail Error.EmptyTensor }
+    let s = 0.0
+    for i in 0..scores.data.len() {
+        let v = 1.0 - targets.data[i] * scores.data[i]
+        if v > 0.0 { s += v }
+    }
+    s / scores.data.len().to_f64()
+}
+
+/// Triplet margin loss `max(0, ||anchor - positive||_2 - ||anchor - negative||_2 + margin)`.
+pub fn triplet_margin_loss(
+    anchor: Tensor, positive: Tensor, negative: Tensor, margin: f64,
+) -> f64 fails { Error } {
+    let d_pos = norm2(sub(anchor, positive)?)
+    let d_neg = norm2(sub(anchor, negative)?)
+    let v = d_pos - d_neg + margin
+    if v > 0.0 { v } else { 0.0 }
+}
+
+/// Binary focal loss with logits (Lin et al., RetinaNet) for class-imbalanced detection.
+pub fn focal_loss_with_logits(
+    logits: Tensor, targets: Tensor, alpha: f64, gamma: f64,
+) -> f64 fails { Error } {
+    require_same_shape(logits, targets)?
+    if logits.is_empty() { fail Error.EmptyTensor }
+    let s = 0.0
+    for i in 0..logits.data.len() {
+        let x = logits.data[i]
+        let y = targets.data[i]
+        let pos = if x > 0.0 { x } else { 0.0 }
+        let bce = pos - x * y + (-x.abs()).exp().log1p()
+        let p = sigmoid_scalar(x)
+        let pt = if y >= 0.5 { p } else { 1.0 - p }
+        let alpha_t = if y >= 0.5 { alpha } else { 1.0 - alpha }
+        s += alpha_t * std.f64.pow(1.0 - pt, gamma) * bce
+    }
+    s / logits.data.len().to_f64()
+}
+
+/// Mean cross-entropy loss with label smoothing `eps in [0.0, 1.0)`.
+pub fn label_smoothing_cross_entropy(
+    logits: Tensor, targets: [u64], smoothing: f64,
+) -> f64 fails { Error } {
+    if smoothing < 0.0 || smoothing >= 1.0 { fail Error.InvalidParam { code: 70u64 } }
+    let (batch, classes) = require_2d(logits)?
+    if batch == 0u64 || classes == 0u64 { fail Error.EmptyTensor }
+    if targets.len() != batch {
+        fail Error.LengthMismatch { expected: batch, actual: targets.len() }
+    }
+    let lsm = log_softmax(logits)?
+    let k_f = classes.to_f64()
+    let on_target = 1.0 - smoothing + smoothing / k_f
+    let off_target = smoothing / k_f
+    let s = 0.0
+    for i in 0..batch {
+        let cls = targets[i]
+        if cls >= classes { fail Error.IndexOutOfBounds { index: cls, limit: classes } }
+        let off = i * classes
+        for j in 0..classes {
+            let w = if j == cls { on_target } else { off_target }
+            s -= w * lsm.data[off + j]
+        }
+    }
+    s / batch.to_f64()
+}
+
+/// L1 regularization penalty `lambda * sum(|w|)`.
+pub fn l1_penalty(w: Tensor, lambda: f64) -> f64 {
+    let s = 0.0
+    for v in w.data { s += v.abs() }
+    lambda * s
+}
+
+/// L2 regularization penalty `0.5 * lambda * sum(w^2)`.
+pub fn l2_penalty(w: Tensor, lambda: f64) -> f64 {
+    let s = 0.0
+    for v in w.data { s += v * v }
+    0.5 * lambda * s
+}

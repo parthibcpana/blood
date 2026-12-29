@@ -1,0 +1,150 @@
+/// Additional initializers (`lecun_normal`, `orthogonal_init`), optimizers (`Adagrad`, `Lion`),
+/// and learning-rate schedules (`exponential_lr`, `linear_warmup_lr`, `warmup_cosine_lr`, `one_cycle_lr`).
+namespace ml
+
+/// LeCun normal initialization (`std = sqrt(1 / fan_in)`), ideal for SELU/tanh networks.
+pub fn Tensor.lecun_normal(rows: u64, cols: u64, mut rng: Rng) -> Tensor fails { Error } {
+    if rows == 0u64 { fail Error.EmptyTensor }
+    let sd = (1.0 / rows.to_f64()).sqrt()
+    Tensor.randn([rows, cols], sd, mut rng)?
+}
+
+/// Orthogonal matrix initialization via modified Gram-Schmidt (`Q^T Q ≈ I` when `rows >= cols`).
+pub fn Tensor.orthogonal_init(rows: u64, cols: u64, mut rng: Rng) -> Tensor fails { Error } {
+    if rows == 0u64 || cols == 0u64 { fail Error.EmptyTensor }
+    let m = Tensor.randn([rows, cols], 1.0, mut rng)?
+    let k = if rows < cols { rows } else { cols }
+    for j in 0..k {
+        // Subtract projections onto all previous orthonormal columns.
+        for prev in 0..j {
+            let dot_p = 0.0
+            for i in 0..rows {
+                dot_p += m.data[i * cols + j] * m.data[i * cols + prev]
+            }
+            for i in 0..rows {
+                m.data[i * cols + j] -= dot_p * m.data[i * cols + prev]
+            }
+        }
+        let nrm_sq = 0.0
+        for i in 0..rows {
+            let v = m.data[i * cols + j]
+            nrm_sq += v * v
+        }
+        let nrm = nrm_sq.sqrt()
+        if nrm > 1e-12 {
+            let inv = 1.0 / nrm
+            for i in 0..rows { m.data[i * cols + j] = m.data[i * cols + j] * inv }
+        }
+    }
+    m
+}
+
+/// Adagrad adaptive-gradient optimizer.
+pub struct Adagrad {
+    pub lr: f64,
+    pub eps: f64,
+    priv accum: Vec<Tensor>,
+}
+
+/// Creates an `Adagrad` optimizer.
+pub fn Adagrad.new(lr: f64, eps: f64) -> Adagrad fails { Error } {
+    if lr <= 0.0 || !lr.is_finite() || eps <= 0.0 { fail Error.InvalidParam { code: 80u64 } }
+    Adagrad { lr, eps, accum: [] }
+}
+
+/// Applies one Adagrad update step to `param` at slot `slot_idx`.
+pub fn Adagrad.step_param(mut opt: Adagrad, slot_idx: u64, mut param: Tensor, grad: Tensor) fails { Error } {
+    require_same_shape(param, grad)?
+    while opt.accum.len() <= slot_idx {
+        opt.accum.push(Tensor.zeros_like(param))
+    }
+    for i in 0..param.data.len() {
+        let g = grad.data[i]
+        let a = opt.accum[slot_idx].data[i] + g * g
+        opt.accum[slot_idx].data[i] = a
+        param.data[i] -= opt.lr * g / (a.sqrt() + opt.eps)
+    }
+}
+
+/// Lion (EvoLved Sign Momentum) optimizer (Chen et al., Google Research 2023).
+pub struct Lion {
+    pub lr: f64,
+    pub beta1: f64,
+    pub beta2: f64,
+    pub weight_decay: f64,
+    priv m: Vec<Tensor>,
+}
+
+/// Creates a `Lion` optimizer (`beta1 = 0.9, beta2 = 0.99`).
+pub fn Lion.new(lr: f64, weight_decay: f64) -> Lion fails { Error } {
+    if lr <= 0.0 || !lr.is_finite() || weight_decay < 0.0 { fail Error.InvalidParam { code: 81u64 } }
+    Lion { lr, beta1: 0.9, beta2: 0.99, weight_decay, m: [] }
+}
+
+/// Applies one Lion update step using sign-based momentum interpolation.
+pub fn Lion.step_param(mut opt: Lion, slot_idx: u64, mut param: Tensor, grad: Tensor) fails { Error } {
+    require_same_shape(param, grad)?
+    while opt.m.len() <= slot_idx {
+        opt.m.push(Tensor.zeros_like(param))
+    }
+    let lr = opt.lr
+    let wd = opt.weight_decay
+    let b1 = opt.beta1
+    let b2 = opt.beta2
+    for i in 0..param.data.len() {
+        let p = param.data[i]
+        let g = grad.data[i]
+        let m_old = opt.m[slot_idx].data[i]
+        let c = b1 * m_old + (1.0 - b1) * g
+        let sgn = if c > 0.0 { 1.0 } else if c < 0.0 { -1.0 } else { 0.0 }
+        let p_decayed = if wd > 0.0 { p * (1.0 - lr * wd) } else { p }
+        param.data[i] = p_decayed - lr * sgn
+        opt.m[slot_idx].data[i] = b2 * m_old + (1.0 - b2) * g
+    }
+}
+
+// --- Additional learning-rate schedules ---
+
+/// Exponential decay schedule: `base_lr * gamma^epoch`.
+pub fn exponential_lr(base_lr: f64, epoch: u64, gamma: f64) -> f64 fails { Error } {
+    if base_lr <= 0.0 || gamma <= 0.0 { fail Error.InvalidParam { code: 82u64 } }
+    base_lr * std.f64.pow(gamma, epoch.to_f64())
+}
+
+/// Linear warmup schedule ramping from `0.0` to `max_lr` over `warmup_steps`.
+pub fn linear_warmup_lr(max_lr: f64, step: u64, warmup_steps: u64) -> f64 fails { Error } {
+    if max_lr <= 0.0 || warmup_steps == 0u64 { fail Error.InvalidParam { code: 83u64 } }
+    if step >= warmup_steps { return max_lr }
+    max_lr * (step.to_f64() / warmup_steps.to_f64())
+}
+
+/// Standard LLM training schedule: linear warmup followed by cosine decay to `min_lr`.
+pub fn warmup_cosine_lr(
+    max_lr: f64, min_lr: f64, step: u64, warmup_steps: u64, total_steps: u64,
+) -> f64 fails { Error } {
+    if total_steps == 0u64 || warmup_steps >= total_steps || max_lr < min_lr {
+        fail Error.InvalidParam { code: 84u64 }
+    }
+    if step < warmup_steps {
+        return max_lr * (step.to_f64() / warmup_steps.to_f64())
+    }
+    let decay_steps = total_steps - warmup_steps
+    cosine_annealing_lr(max_lr, min_lr, step - warmup_steps, decay_steps)?
+}
+
+/// One-cycle LR policy ramping `min_lr -> max_lr -> min_lr`.
+pub fn one_cycle_lr(
+    max_lr: f64, min_lr: f64, step: u64, total_steps: u64, pct_start: f64,
+) -> f64 fails { Error } {
+    if total_steps == 0u64 || pct_start <= 0.0 || pct_start >= 1.0 || max_lr < min_lr {
+        fail Error.InvalidParam { code: 85u64 }
+    }
+    let peak = (total_steps.to_f64() * pct_start).to_u64()
+    if peak == 0u64 { peak = 1u64 }
+    if step <= peak {
+        let t = step.to_f64() / peak.to_f64()
+        min_lr + (max_lr - min_lr) * t
+    } else {
+        cosine_annealing_lr(max_lr, min_lr, step - peak, total_steps - peak)?
+    }
+}

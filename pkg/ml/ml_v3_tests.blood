@@ -1,0 +1,147 @@
+namespace ml
+
+priv fn v3_approx(a: f64, b: f64, tol: f64) -> bool {
+    let d = (a - b).abs()
+    !d.is_nan() && d <= tol
+}
+
+test "int8 symmetric, u8 affine, and per-channel quantized matmul" {
+    let w = Tensor.mat2(3u64, 2u64, [1.5, -2.0, 0.25, 4.0, -0.75, 1.0])?
+    let x = Tensor.mat2(2u64, 3u64, [1.0, -1.0, 0.5, 0.2, 0.8, -0.4])?
+
+    let q_sym = quantize_i8_symmetric(w)?
+    let w_sym = dequantize_i8_symmetric(q_sym)
+    assert Tensor.eq_approx(w, w_sym, 0.05)
+
+    let q_aff = quantize_u8_affine(w)?
+    let w_aff = dequantize_u8_affine(q_aff)
+    assert Tensor.eq_approx(w, w_aff, 0.05)
+
+    let qw = quantize_weight_per_channel(w)?
+    let y_q = matmul_quant_i8(x, qw)?
+    let y_f = matmul(x, w)?
+    assert Tensor.eq_approx(y_q, y_f, 0.08)
+}
+
+test "RNN, GRU, LSTM unrolling and positional encodings (sinusoidal + RoPE)" {
+    let rng = Rng.new(11u64)
+    let xs = Tensor.randn([4u64, 3u64], 0.5, mut rng)?
+
+    let rnn = RnnCell.new(3u64, 5u64, mut rng)?
+    let rh = rnn.unroll(xs)?
+    assert rh.dims[0] == 4u64 && rh.dims[1] == 5u64
+
+    let gru = GruCell.new(3u64, 5u64, mut rng)?
+    let gh = gru.unroll(xs)?
+    assert gh.dims[0] == 4u64 && gh.dims[1] == 5u64
+
+    let lstm = LstmCell.new(3u64, 5u64, mut rng)?
+    let (lh, lc) = lstm.unroll(xs)?
+    assert lh.dims[0] == 4u64 && lh.dims[1] == 5u64
+    assert lc.dims[0] == 1u64 && lc.dims[1] == 5u64
+
+    let pe = sinusoidal_positional_encoding(8u64, 6u64)?
+    assert pe.dims[0] == 8u64 && pe.dims[1] == 6u64
+    assert v3_approx(pe.get2(0u64, 0u64)?, 0.0, 1e-12)
+    assert v3_approx(pe.get2(0u64, 1u64)?, 1.0, 1e-12)
+
+    // RoPE must preserve L2 norm of every token vector.
+    let q = Tensor.mat2(3u64, 4u64, [1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.5, -0.5, 0.2, 0.3, 0.4, 0.5])?
+    let qr = rope_apply(q, 5u64, 10000.0)?
+    for i in 0..3u64 {
+        let n0 = norm2(q.slice_rows(i, i + 1u64)?)
+        let n1 = norm2(qr.slice_rows(i, i + 1u64)?)
+        assert v3_approx(n0, n1, 1e-12)
+    }
+}
+
+test "full TransformerLm runs autoregressive forward and greedy/temperature generation" {
+    let rng = Rng.new(77u64)
+    let lm = TransformerLm.new(16u64, 8u64, 2u64, 2u64, 16u64, mut rng)?
+    let prompt: [u64; 3] = [1u64, 5u64, 9u64]
+    let logits = lm.forward(prompt)?
+    assert logits.dims[0] == 3u64 && logits.dims[1] == 16u64
+
+    let generated = lm.generate_greedy(prompt, 4u64)?
+    assert generated.len() == 7u64
+    for tok in generated {
+        assert tok < 16u64
+    }
+
+    let last_row = logits.slice_rows(2u64, 3u64)?.flatten()
+    let tok_t = sample_temperature(last_row, 0.8, mut rng)?
+    assert tok_t < 16u64
+    assert sample_temperature(last_row, 0.0, mut rng)? == argmax(last_row)?
+}
+
+test "extra losses and L1/L2 regularization penalties" {
+    let logits = Tensor.mat2(2u64, 3u64, [1.0, 2.0, 0.5, -0.5, 0.0, 1.5])?
+    let lsm = log_softmax(logits)?
+    let probs = softmax(logits)?
+    assert v3_approx(kl_div_loss(lsm, probs)?, 0.0, 1e-12)
+
+    let a = Tensor.vec1([1.0, 0.0, 0.0])
+    let b = Tensor.vec1([0.0, 1.0, 0.0])
+    assert v3_approx(cosine_embedding_loss(a, a, 1.0, 0.0)?, 0.0, 1e-12)
+    assert v3_approx(cosine_embedding_loss(a, b, 1.0, 0.0)?, 1.0, 1e-12)
+
+    let scores = Tensor.vec1([2.0, 0.5, -1.0])
+    let targets = Tensor.vec1([1.0, 1.0, -1.0])
+    assert v3_approx(hinge_loss(scores, targets)?, 0.5 / 3.0, 1e-12)
+
+    let tm = triplet_margin_loss(a, a, b, 1.0)?
+    assert tm >= 0.0 && tm < 1.0
+
+    let fl = focal_loss_with_logits(
+        Tensor.vec1([2.0, -2.0]),
+        Tensor.vec1([1.0, 0.0]),
+        0.25,
+        2.0,
+    )?
+    assert fl > 0.0 && fl < 0.05
+
+    let ce_plain = cross_entropy_loss(logits, [1u64, 2u64])?
+    let ce_smooth = label_smoothing_cross_entropy(logits, [1u64, 2u64], 0.1)?
+    assert ce_smooth > ce_plain
+
+    let w = Tensor.vec1([-2.0, 3.0])
+    assert v3_approx(l1_penalty(w, 0.5), 2.5, 1e-12)
+    assert v3_approx(l2_penalty(w, 2.0), 13.0, 1e-12)
+}
+
+test "orthogonal_init, Adagrad, Lion, and warmup/one-cycle LR schedules" {
+    let rng = Rng.new(2026u64)
+    let q = Tensor.orthogonal_init(4u64, 4u64, mut rng)?
+    let qtq = matmul_at_b(q, q)?
+    let eye = Tensor.eye(4u64)?
+    assert Tensor.eq_approx(qtq, eye, 1e-10)
+
+    let lecun = Tensor.lecun_normal(4u64, 3u64, mut rng)?
+    assert lecun.dims[0] == 4u64 && lecun.dims[1] == 3u64
+
+    // Minimize f(w) = (w - 3)^2 with Adagrad and Lion.
+    let w_ag = Tensor.vec1([0.0])
+    let ag = Adagrad.new(0.5, 1e-8)?
+    for _ in 0..80 {
+        let g = Tensor.vec1([2.0 * (w_ag.data[0] - 3.0)])
+        ag.step_param(0u64, mut w_ag, g)?
+    }
+    assert v3_approx(w_ag.data[0], 3.0, 0.05)
+
+    let w_li = Tensor.vec1([0.0])
+    let li = Lion.new(0.05, 0.0)?
+    for _ in 0..120 {
+        let g = Tensor.vec1([2.0 * (w_li.data[0] - 3.0)])
+        li.step_param(0u64, mut w_li, g)?
+    }
+    assert v3_approx(w_li.data[0], 3.0, 0.5)
+
+    assert v3_approx(exponential_lr(1.0, 2u64, 0.5)?, 0.25, 1e-12)
+    assert v3_approx(linear_warmup_lr(0.1, 5u64, 10u64)?, 0.05, 1e-12)
+    assert v3_approx(warmup_cosine_lr(1.0, 0.0, 0u64, 10u64, 100u64)?, 0.0, 1e-12)
+    assert v3_approx(warmup_cosine_lr(1.0, 0.0, 10u64, 10u64, 100u64)?, 1.0, 1e-12)
+    assert v3_approx(warmup_cosine_lr(1.0, 0.0, 100u64, 10u64, 100u64)?, 0.0, 1e-12)
+    assert v3_approx(one_cycle_lr(1.0, 0.1, 0u64, 100u64, 0.3)?, 0.1, 1e-12)
+    assert v3_approx(one_cycle_lr(1.0, 0.1, 30u64, 100u64, 0.3)?, 1.0, 1e-12)
+    assert v3_approx(one_cycle_lr(1.0, 0.1, 100u64, 100u64, 0.3)?, 0.1, 1e-12)
+}

@@ -49,6 +49,11 @@ pub fn xor_demo() -> f64 fails { ml.Error } {
 | `autograd.blood` | Dynamic Wengert `Tape`, `Var`, `backward()` across all recorded ops including `mse_loss`, `bce_with_logits_loss`, and `cross_entropy_logits` |
 | `nn.blood` | `Activation`, `Linear`, `Embedding`, `LayerNorm`, `BatchNorm1d`, `dropout`, standalone losses (`mse_loss`, `mae_loss`, `huber_loss`, `bce_with_logits_loss`, `cross_entropy_loss`) |
 | `vision_attn.blood` | `RmsNorm`, causal `MultiHeadAttention`, `conv1d`, `conv2d`, `max_pool2d`, `avg_pool2d` |
+| `transformer.blood` | `SwiGluMlp`, `TransformerBlock`, `TransformerLm`, `sample_greedy`, `sample_temperature`, `generate_greedy` |
+| `recurrent.blood` | `RnnCell`, `GruCell`, `LstmCell`, `sinusoidal_positional_encoding`, `rope_apply` |
+| `quant.blood` | `quantize_i8_symmetric`, `quantize_u8_affine`, `quantize_weight_per_channel`, `matmul_quant_i8` |
+| `losses_extra.blood` | `kl_div_loss`, `cosine_embedding_loss`, `hinge_loss`, `triplet_margin_loss`, `focal_loss_with_logits`, `label_smoothing_cross_entropy`, `l1_penalty`, `l2_penalty` |
+| `init_optim_extra.blood` | `lecun_normal`, `orthogonal_init`, `Adagrad`, `Lion`, `exponential_lr`, `linear_warmup_lr`, `warmup_cosine_lr`, `one_cycle_lr` |
 | `serialize.blood` | Versioned little-endian `MLWT` binary codec (`Tensor.to_bytes`/`from_bytes`, `save_tensors`, `load_tensors`) |
 | `data.blood` | `StandardScaler`, `MinMaxScaler`, `one_hot`, `train_val_split` |
 | `optim.blood` | `Sgd` (momentum + L2 weight decay), `Adam`, `AdamW` (decoupled weight decay), `RmsProp`, `clip_grad_norm`, `step_lr`, `cosine_annealing_lr` |

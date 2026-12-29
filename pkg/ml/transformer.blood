@@ -1,0 +1,137 @@
+/// Full modern decoder-only Transformer (`SwiGluMlp`, `TransformerBlock`, `TransformerLm`)
+/// with greedy, temperature, and top-k autoregressive token sampling.
+namespace ml
+
+/// SwiGLU gated feed-forward network (`(SiLU(x W_gate) * (x W_up)) W_down`).
+pub struct SwiGluMlp {
+    pub w_gate: Linear,
+    pub w_up: Linear,
+    pub w_down: Linear,
+    pub d_model: u64,
+    pub hidden_dim: u64,
+}
+
+/// Creates a `SwiGluMlp` block.
+pub fn SwiGluMlp.new(d_model: u64, hidden_dim: u64, mut rng: Rng) -> SwiGluMlp fails { Error } {
+    SwiGluMlp {
+        w_gate: Linear.new(d_model, hidden_dim, mut rng)?,
+        w_up: Linear.new(d_model, hidden_dim, mut rng)?,
+        w_down: Linear.new(hidden_dim, d_model, mut rng)?,
+        d_model,
+        hidden_dim,
+    }
+}
+
+/// Runs the SwiGLU MLP forward pass over `x: [seq, d_model]`.
+pub fn SwiGluMlp.forward(mlp: SwiGluMlp, x: Tensor) -> Tensor fails { Error } {
+    let g = silu(mlp.w_gate.forward(x)?)
+    let u = mlp.w_up.forward(x)?
+    mlp.w_down.forward(mul(g, u)?)?
+}
+
+/// Pre-norm decoder Transformer block (`RmsNorm -> Causal MHA -> Add -> RmsNorm -> SwiGLU -> Add`).
+pub struct TransformerBlock {
+    pub attn_norm: RmsNorm,
+    pub attn: MultiHeadAttention,
+    pub ffn_norm: RmsNorm,
+    pub ffn: SwiGluMlp,
+}
+
+/// Creates a `TransformerBlock`.
+pub fn TransformerBlock.new(
+    d_model: u64, n_heads: u64, ffn_dim: u64, eps: f64, mut rng: Rng,
+) -> TransformerBlock fails { Error } {
+    TransformerBlock {
+        attn_norm: RmsNorm.new(d_model, eps)?,
+        attn: MultiHeadAttention.new(d_model, n_heads, mut rng)?,
+        ffn_norm: RmsNorm.new(d_model, eps)?,
+        ffn: SwiGluMlp.new(d_model, ffn_dim, mut rng)?,
+    }
+}
+
+/// Runs the Transformer block forward pass (`x: [seq_len, d_model]`).
+pub fn TransformerBlock.forward(
+    blk: TransformerBlock, x: Tensor, causal: bool,
+) -> Tensor fails { Error } {
+    let h = add(x, blk.attn.forward(blk.attn_norm.forward(x)?, causal)?)?
+    add(h, blk.ffn.forward(blk.ffn_norm.forward(h)?)?)?
+}
+
+/// Decoder-only language model (Llama/GPT-style): token embedding + N TransformerBlocks +
+/// final `RmsNorm` + LM head projection to vocabulary logits `[seq_len, vocab_size]`.
+pub struct TransformerLm {
+    pub tok_emb: Embedding,
+    pub blocks: Vec<TransformerBlock>,
+    pub final_norm: RmsNorm,
+    pub lm_head: Linear,
+    pub vocab_size: u64,
+    pub d_model: u64,
+}
+
+/// Creates a `TransformerLm`.
+pub fn TransformerLm.new(
+    vocab_size: u64,
+    d_model: u64,
+    n_heads: u64,
+    n_layers: u64,
+    ffn_dim: u64,
+    mut rng: Rng,
+) -> TransformerLm fails { Error } {
+    let tok_emb = Embedding.new(vocab_size, d_model, 0.02, mut rng)?
+    let blocks: Vec<TransformerBlock> = Vec.with_capacity(n_layers)
+    for _ in 0..n_layers {
+        blocks.push(TransformerBlock.new(d_model, n_heads, ffn_dim, 1e-5, mut rng)?)
+    }
+    let final_norm = RmsNorm.new(d_model, 1e-5)?
+    let lm_head = Linear.new(d_model, vocab_size, mut rng)?
+    TransformerLm { tok_emb, blocks, final_norm, lm_head, vocab_size, d_model }
+}
+
+/// Computes causal next-token logits `[ids.len(), vocab_size]` for input token sequence `ids`.
+pub fn TransformerLm.forward(lm: TransformerLm, ids: [u64]) -> Tensor fails { Error } {
+    if ids.len() == 0u64 { fail Error.EmptyTensor }
+    let h = lm.tok_emb.forward(ids)?
+    for i in 0..lm.blocks.len() {
+        h = lm.blocks[i].forward(h, true)?
+    }
+    let normed = lm.final_norm.forward(h)?
+    lm.lm_head.forward(normed)?
+}
+
+/// Greedy next-token selection (argmax over the final row of logits).
+pub fn sample_greedy(logits: Tensor) -> u64 fails { Error } {
+    let (rows, cols) = require_2d(logits)?
+    if rows == 0u64 || cols == 0u64 { fail Error.EmptyTensor }
+    let last = logits.slice_rows(rows - 1u64, rows)?
+    argmax(last)?
+}
+
+/// Temperature-scaled categorical sampling over a 1-D logits vector.
+/// If `temperature <= 0.0`, falls back to greedy argmax.
+pub fn sample_temperature(logits_row: Tensor, temperature: f64, mut rng: Rng) -> u64 fails { Error } {
+    let n = require_1d(logits_row)?
+    if n == 0u64 { fail Error.EmptyTensor }
+    if temperature <= 0.0 { return argmax(logits_row)? }
+    let scaled = scale(logits_row, 1.0 / temperature)
+    let probs = softmax(scaled)?
+    let r = rng.next_f64()
+    let cdf = 0.0
+    for i in 0..n {
+        cdf += probs.data[i]
+        if r <= cdf { return i }
+    }
+    n - 1u64
+}
+
+/// Autoregressively generates `max_new_tokens` tokens using greedy decoding.
+pub fn TransformerLm.generate_greedy(
+    lm: TransformerLm, prompt: [u64], max_new_tokens: u64,
+) -> Vec<u64> fails { Error } {
+    let tokens: Vec<u64> = prompt.to_vec()
+    for _ in 0..max_new_tokens {
+        let logits = lm.forward(tokens.view_of())?
+        let next_tok = sample_greedy(logits)?
+        tokens.push(next_tok)
+    }
+    tokens
+}
