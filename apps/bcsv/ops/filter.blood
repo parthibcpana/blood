@@ -920,15 +920,16 @@ fn Moments.stddev_val(a: Moments) -> f64 {
     clamp_finite_f64(scale_pow2(q.sqrt(), s))
 }
 
-fn Moments.render(a: Moments) -> str {
-    let text = "count,sum,min,max,mean,stddev\n${a.n},"
+fn Moments.render(a: Moments, delim: u8) -> str {
+    let sep = if delim == '\t' { "\t" } else { let b: [u8; 1] = [delim]; std.text.from_utf8_lossy(b[0..1]) }
+    let text = "count${sep}sum${sep}min${sep}max${sep}mean${sep}stddev\n${a.n}${sep}"
     if a.n == 0 {
-        text.push("0,,,,\n")
+        text.push("0${sep}${sep}${sep}${sep}\n")
         return text
     }
     text.push_f64_shortest(a.total_sum())
     for x in [a.min, a.max, a.mean_val(), a.stddev_val()] {
-        text.push(",")
+        text.push(sep)
         text.push_f64_shortest(x)
     }
     text.push("\n")

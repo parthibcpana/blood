@@ -798,7 +798,7 @@ priv fn stream_finish(mut st: StreamState) needs { std.sys.Stdio } fails { std.s
             out.push_byte('\n')
             out.flush()?
         },
-        .Stats { stats, .. } => std.sys.Stdio.write_out(stats.values.render())?,
+        .Stats { stats, .. } => std.sys.Stdio.write_out(stats.values.render(st.opts.delimiter))?,
         .Select(s) => { let out = move s.out; out.flush()? },
         .Filter(s) => { let out = move s.out; out.flush()? },
         .Slice(s) => { let out = move s.out; out.flush()? },
