@@ -200,7 +200,7 @@ priv fn tracked_list(
             }
         }
         if gate is EntryGate.Probe { needs } {
-            if !(probe_entry_path(joined, needs, kind, opts.follow, opts) is .Pass) { continue }
+            if !(probe_entry_path(joined, needs, kind, false, opts) is .Pass) { continue }
         }
         sink.record(b"", body, span.lo, span.hi, dir)
         if sink.stop { break }
