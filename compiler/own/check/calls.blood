@@ -416,10 +416,24 @@ priv fn check_spliced_call(owner: blood.cfg.Cfg, self_row: Option<u32>, g: blood
                 alias = check_mut_paths_overlap(g, env, d, flow, cur, a, b)
             }
             if !alias { continue }
-            out.diags.push(CheckDiag { code: if ai < cc { blood.Code.CallAliases } else { blood.Code.AliasedCallArguments }, site, why: Why.Args { first: ai.to_u32(), second: aj.to_u32() } })
+            let why = if ai < cc {
+                Why.Args { first: ai.to_u32(), second: aj.to_u32() }
+            } else {
+                let w_ai = rows.writes[ai].len() > 0 || (ai < indirect_writes.len() && indirect_writes[ai].len() > 0)
+                let w_aj = rows.writes[aj].len() > 0 || (aj < indirect_writes.len() && indirect_writes[aj].len() > 0)
+                aliased_arg_why(ai, aj, w_ai, w_aj)
+            }
+            out.diags.push(CheckDiag { code: if ai < cc { blood.Code.CallAliases } else { blood.Code.AliasedCallArguments }, site, why })
             return
         }
     }
+}
+
+/// Order `(first, second)` so `first` is the writing/`mut` argument when only one side writes,
+/// matching `why_summary.blood`'s `"argument {second+1} reads the same place argument {first+1} lends mut"`.
+priv fn aliased_arg_why(ai: u64, aj: u64, writes_ai: bool, writes_aj: bool) -> Why {
+    if !writes_ai && writes_aj { Why.Args { first: aj.to_u32(), second: ai.to_u32() } }
+    else { Why.Args { first: ai.to_u32(), second: aj.to_u32() } }
 }
 
 priv fn check_call(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, actuals: Vec<blood.cfg.Arg>, mut memo: Option<TypeMemo>, mut out: CheckResult) {
@@ -516,7 +530,14 @@ priv fn check_call(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, actu
                     ctx.g, ctx.env, ctx.domains, ctx.oracle, ctx.flow, cur, id, args, ai, aj,
                 ))
             if shared || mut_alias {
-                out.diags.push(CheckDiag { code: if ai < capture_count { blood.Code.CallAliases } else { blood.Code.AliasedCallArguments }, site: ctx.g.op_site(id), why: Why.Args { first: ai.to_u32(), second: aj.to_u32() } })
+                let why = if ai < capture_count {
+                    Why.Args { first: ai.to_u32(), second: aj.to_u32() }
+                } else {
+                    let w_ai = writes[ai].len() > 0 || (ai < indirect_writes.len() && indirect_writes[ai].len() > 0)
+                    let w_aj = writes[aj].len() > 0 || (aj < indirect_writes.len() && indirect_writes[aj].len() > 0)
+                    aliased_arg_why(ai, aj, w_ai, w_aj)
+                }
+                out.diags.push(CheckDiag { code: if ai < capture_count { blood.Code.CallAliases } else { blood.Code.AliasedCallArguments }, site: ctx.g.op_site(id), why })
                 return
             }
         }
@@ -594,7 +615,14 @@ priv fn check_call(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, actu
                 || check_mut_args_overlap(
                     ctx.g, ctx.env, ctx.domains, ctx.oracle, ctx.flow, cur, id, args, ai, aj,
                 )
-            if alias { out.diags.push(CheckDiag { code: if ai < capture_count { blood.Code.CallAliases } else { blood.Code.AliasedCallArguments }, site: ctx.g.op_site(id), why: Why.Args { first: ai.to_u32(), second: aj.to_u32() } }) }
+            if alias {
+                let why = if ai < capture_count {
+                    Why.Args { first: ai.to_u32(), second: aj.to_u32() }
+                } else {
+                    aliased_arg_why(ai, aj, writes[ai].len() > 0, writes[aj].len() > 0)
+                }
+                out.diags.push(CheckDiag { code: if ai < capture_count { blood.Code.CallAliases } else { blood.Code.AliasedCallArguments }, site: ctx.g.op_site(id), why })
+            }
         }
     }
     if check_oracle_summary_idx(ctx.oracle, blood.Ordinal.index(id)) is .Some(si) {
