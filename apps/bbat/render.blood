@@ -475,14 +475,15 @@ pub fn render_bytes(data: [u8], display_name: str, opts: RenderOpts, sgr: ThemeS
             in_user && (!opts.diff_only || render_cursor_hit(line_no, diff.view_of(), mut diff_cur))
         }
         if !all_shown {
-            if !shown {
-                skipped = true
-            } else if opts.squeeze_blank && render_blank(line) {
-                blank_run += 1
-                shown = blank_run <= opts.squeeze_limit
-            } else {
-                blank_run = 0
+            if opts.squeeze_blank {
+                if render_blank(line) {
+                    blank_run += 1
+                    if shown && blank_run > opts.squeeze_limit { shown = false }
+                } else {
+                    blank_run = 0
+                }
             }
+            if !shown { skipped = true }
         }
         // Normalize once, before deciding which lexer pass consumes this row.
         let src: [u8] = line
